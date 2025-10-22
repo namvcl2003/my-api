@@ -1,0 +1,3 @@
+npm run crawler:schedule
+
+npm run dev
