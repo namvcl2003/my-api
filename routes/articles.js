@@ -298,22 +298,26 @@ const Article = require('../models/Article');
  */
 router.get('/', async (req, res) => {
   try {
-    const { category, source, search, date, page = 1, limit = 20 } = req.query;
-    
+    const { category, source, search, date, page = 1, limit = 20, randomize } = req.query;
+
+    // 🎲 Trang chủ (không có filter) → bật randomize để trộn bài
+    const shouldRandomize = randomize === 'true' || (!category && !source && !search && !date);
+
     const result = await Article.findByFilters({
       category,
       source,
       search,
       date,
       page: parseInt(page),
-      limit: Math.min(100, parseInt(limit))
+      limit: Math.min(100, parseInt(limit)),
+      randomize: shouldRandomize
     });
-    
+
     res.json({
       articles: result.articles,
       ...result.pagination
     });
-    
+
   } catch (error) {
     console.error('Error fetching articles:', error);
     res.status(500).json({
@@ -351,22 +355,30 @@ router.get('/', async (req, res) => {
  */
 router.get('/:id', async (req, res) => {
   try {
-    const article = await Article.findById(req.params.id);
-    
+    const articleId = req.params.id;
+    console.log(`📖 Fetching article: ${articleId}`);
+
+    // ⚡ Method 1: Atomic increment + fetch
+    const article = await Article.findByIdAndUpdate(
+      articleId,
+      { $inc: { view_count: 1 } },
+      { new: true } // Trả về document SAU khi increment
+    );
+
     if (!article) {
+      console.log(`❌ Article not found: ${articleId}`);
       return res.status(404).json({
         error: 'Không tìm thấy bài viết'
       });
     }
-    
-    article.incrementViewCount().catch(err => 
-      console.warn('Failed to increment view:', err)
-    );
-    
+
+    console.log(`✅ Article found, view_count incremented to: ${article.view_count}`);
+
+    // Trả response với view_count đã tăng
     res.json(article);
-    
+
   } catch (error) {
-    console.error('Error fetching article:', error);
+    console.error('❌ Error fetching article:', error);
     res.status(500).json({
       error: 'Lỗi khi lấy bài viết',
       message: error.message

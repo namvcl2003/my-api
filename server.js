@@ -19,6 +19,11 @@ const categoriesRoutes = require('./routes/categories');
 const sourcesRoutes = require('./routes/sources');
 const statsRoutes = require('./routes/stats');
 const healthRoutes = require('./routes/health');
+const authRoutes = require('./routes/auth');
+const bookmarksRoutes = require('./routes/bookmarks');
+const readingHistoryRoutes = require('./routes/reading-history');
+const reactionsRoutes = require('./routes/reactions');
+const personalizationRoutes = require('./routes/personalization');
 
 // ========== MIDDLEWARE ==========
 
@@ -113,6 +118,11 @@ app.get('/', (req, res) => {
     timestamp: new Date().toISOString(),
     documentation: `${req.protocol}://${req.get('host')}/api`,
     endpoints: {
+      auth: '/api/auth',
+      bookmarks: '/api/bookmarks',
+      readingHistory: '/api/reading-history',
+      reactions: '/api/reactions',
+      personalization: '/api/personalization',
       articles: '/api/articles',
       categories: '/api/categories',
       sources: '/api/sources',
@@ -151,13 +161,49 @@ app.get('/api', (req, res) => {
       'GET /categories': 'Lấy danh sách chuyên mục',
       'GET /sources': 'Lấy danh sách nguồn tin',
       'GET /stats': 'Lấy thống kê',
-      'GET /health': 'Kiểm tra trạng thái server'
+      'GET /health': 'Kiểm tra trạng thái server',
+      'POST /auth/register': 'Đăng ký tài khoản',
+      'POST /auth/login': 'Đăng nhập',
+      'POST /auth/refresh': 'Refresh token',
+      'GET /auth/profile': 'Lấy thông tin user (yêu cầu auth)',
+      'PUT /auth/profile': 'Cập nhật thông tin (yêu cầu auth)',
+      'PUT /auth/preferences': 'Cập nhật preferences (yêu cầu auth)',
+      'POST /auth/change-password': 'Đổi mật khẩu (yêu cầu auth)',
+      'POST /auth/logout': 'Đăng xuất (yêu cầu auth)',
+      'DELETE /auth/account': 'Xóa tài khoản (yêu cầu auth)',
+      'GET /bookmarks': 'Lấy danh sách bookmarks (yêu cầu auth)',
+      'POST /bookmarks': 'Thêm bookmark (yêu cầu auth)',
+      'DELETE /bookmarks/:articleId': 'Xóa bookmark (yêu cầu auth)',
+      'GET /reading-history': 'Lấy lịch sử đọc (yêu cầu auth)',
+      'POST /reading-history': 'Tạo/cập nhật lịch sử đọc (yêu cầu auth)',
+      'GET /reading-history/stats': 'Thống kê đọc (yêu cầu auth)',
+      'GET /reading-history/recent': 'Bài đọc gần đây (yêu cầu auth)',
+      'DELETE /reading-history/:articleId': 'Xóa lịch sử (yêu cầu auth)',
+      'POST /reactions': 'Thêm/toggle reaction (yêu cầu auth)',
+      'GET /reactions/article/:articleId': 'Lấy reactions của bài viết (yêu cầu auth)',
+      'GET /reactions/user': 'Lấy reactions của user (yêu cầu auth)',
+      'GET /reactions/stats': 'Thống kê reactions (yêu cầu auth)',
+      'DELETE /reactions/:articleId': 'Xóa reactions (yêu cầu auth)',
+      'GET /personalization/recommendations': 'Lấy đề xuất cá nhân hóa (yêu cầu auth)',
+      'GET /personalization/interests': 'Lấy sở thích người dùng (yêu cầu auth)',
+      'PUT /personalization/preferences': 'Cập nhật sở thích (yêu cầu auth)',
+      'PUT /personalization/settings': 'Cập nhật cài đặt (yêu cầu auth)',
+      'GET /personalization/trending': 'Lấy bài viết thịnh hành',
+      'GET /personalization/similar/:articleId': 'Lấy bài viết tương tự',
+      'POST /personalization/refresh': 'Làm mới sở thích (yêu cầu auth)',
+      'GET /personalization/feed': 'Lấy bảng tin cá nhân hóa (yêu cầu auth)',
+      'DELETE /personalization/reset': 'Xóa dữ liệu cá nhân hóa (yêu cầu auth)'
     }
   });
 });
 
 // API routes
 app.use('/api/health', healthRoutes);
+app.use('/api/auth', authRoutes);
+app.use('/api/bookmarks', bookmarksRoutes);
+app.use('/api/reading-history', readingHistoryRoutes);
+app.use('/api/reactions', reactionsRoutes);
+app.use('/api/personalization', personalizationRoutes);
 app.use('/api/articles', articlesRoutes);
 app.use('/api/categories', categoriesRoutes);
 app.use('/api/sources', sourcesRoutes);

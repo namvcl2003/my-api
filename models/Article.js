@@ -63,8 +63,9 @@ const articleSchema = new mongoose.Schema({
     trim: true
   },
   view_count: {
-    type: String,
-    default: '0'
+    type: Number,
+    default: 0,
+    min: 0
   },
   crawl_timestamp: {
     type: String,
@@ -126,28 +127,28 @@ articleSchema.set('toJSON', {
 
 // Static methods
 articleSchema.statics.findByFilters = async function(filters = {}, options = {}) {
-  const { category, source, search, date, page = 1, limit = 20 } = filters;
+  const { category, source, search, date, page = 1, limit = 20, randomize = false } = filters;
   const skip = (page - 1) * limit;
-  
+
   let query = {};
-  
+
   if (category && category !== 'Tất cả') {
     query.category = category;
   }
-  
+
   if (source && source !== 'Tất cả') {
     const sourceMap = { 'Dân Trí': 'dantri', 'VnExpress': 'vnexpress' };
     query.source = sourceMap[source] || source.toLowerCase();
   }
-  
+
   if (search) {
     query.$text = { $search: search };
   }
-  
+
   if (date) {
     const now = new Date();
     let startDate;
-    
+
     switch (date) {
       case 'today':
         startDate = new Date(now.setHours(0, 0, 0, 0));
@@ -159,18 +160,85 @@ articleSchema.statics.findByFilters = async function(filters = {}, options = {})
         startDate = new Date(now.getFullYear(), now.getMonth(), 1);
         break;
     }
-    
+
     if (startDate) {
-      query.crawl_timestamp = { 
+      query.crawl_timestamp = {
         $gte: startDate.toISOString().substring(0, 19).replace('T', ' ')
       };
     }
   }
-  
-  const sortOptions = search 
+
+  // 🎲 RANDOM MODE: Dành cho trang chủ
+  if (randomize && !search) {
+    // Lấy bài trong 7 ngày gần nhất để đảm bảo fresh content
+    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
+      .toISOString().substring(0, 19).replace('T', ' ');
+
+    const recentQuery = {
+      ...query,
+      crawl_timestamp: {
+        $gte: sevenDaysAgo,
+        ...(query.crawl_timestamp || {})
+      }
+    };
+
+    // ⚡ BATCH MODE: Lấy nhiều bài một lần cho client tự pagination
+    // Page 1: Lấy 50 bài, random, trả về tất cả
+    // Page 2+: Client dùng cache, không gọi API
+    if (page === 1) {
+      const batchSize = 50; // Lấy 50 bài cho 5 pages (10 bài/page)
+
+      const pipeline = [
+        { $match: recentQuery },
+        { $sample: { size: batchSize } }, // Random 50 bài
+        // Thêm virtual fields và ensure view_count không null
+        {
+          $addFields: {
+            id: '$_id',
+            sourceDisplayName: {
+              $cond: {
+                if: { $eq: ['$source', 'vnexpress'] },
+                then: 'VnExpress',
+                else: 'Dân Trí'
+              }
+            },
+            // ✅ Đảm bảo view_count luôn có giá trị (không null)
+            view_count: {
+              $cond: {
+                if: { $ifNull: ['$view_count', false] },
+                then: '$view_count',
+                else: 0
+              }
+            }
+          }
+        }
+      ];
+
+      const articles = await this.aggregate(pipeline);
+      const total = await this.countDocuments(recentQuery);
+
+      return {
+        articles, // Trả về TẤT CẢ 50 bài
+        pagination: {
+          currentPage: 1,
+          totalPages: Math.ceil(batchSize / limit), // 5 pages
+          total: batchSize, // Client chỉ cần biết batch size
+          hasMore: false, // Không có page 2 từ server
+          isBatch: true, // Flag để client biết đây là batch mode
+          batchSize
+        }
+      };
+    }
+
+    // Page 2+: Không nên gọi đến đây (client tự pagination)
+    // Nhưng nếu có thì fallback về normal mode
+  }
+
+  // 📝 NORMAL MODE: Sort theo timestamp như cũ
+  const sortOptions = search
     ? { score: { $meta: 'textScore' }, crawl_timestamp: -1 }
     : { crawl_timestamp: -1 };
-  
+
   const [articles, total] = await Promise.all([
     this.find(query, search ? { score: { $meta: 'textScore' } } : {})
       .sort(sortOptions)
@@ -179,7 +247,7 @@ articleSchema.statics.findByFilters = async function(filters = {}, options = {})
       .lean(),
     this.countDocuments(query)
   ]);
-  
+
   return {
     articles,
     pagination: {
@@ -241,15 +309,9 @@ articleSchema.statics.getStats = async function() {
 };
 
 // Instance methods
-articleSchema.methods.incrementViewCount = async function() {
-  try {
-    const count = parseInt(this.view_count.replace(/,/g, '')) || 0;
-    this.view_count = (count + 1).toString();
-    return this.save();
-  } catch (e) {
-    return this;
-  }
-};
+// ⚡ Không cần method này nữa - dùng $inc atomic operation ở route
+// articleSchema.methods.incrementViewCount đã được thay thế bởi:
+// Article.findByIdAndUpdate(id, { $inc: { view_count: 1 } })
 
 // Pre-save middleware
 articleSchema.pre('save', function(next) {
