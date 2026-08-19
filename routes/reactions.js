@@ -4,6 +4,7 @@ const express = require('express');
 const router = express.Router();
 const Reaction = require('../models/Reaction');
 const { authMiddleware } = require('../middleware/auth');
+const RecommendationEventService = require('../services/recommendationEventService');
 
 // All routes require authentication
 router.use(authMiddleware);
@@ -39,6 +40,19 @@ router.post('/', async (req, res) => {
     if (result.action === 'added' && Object.keys(metadata).length > 0) {
       result.reaction.metadata = metadata;
       await result.reaction.save();
+    }
+
+    if (result.action === 'added') {
+      RecommendationEventService.log({
+        userId: req.user._id,
+        articleId,
+        eventType: 'reaction',
+        source: 'article_detail',
+        recommendationModel: 'behavior_log',
+        engagement: {
+          reactionType
+        }
+      });
     }
 
     res.json({

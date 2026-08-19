@@ -222,13 +222,17 @@ readingHistorySchema.statics.getRecentlyRead = async function(userId, limit = 10
 
 // Update reading progress
 readingHistorySchema.methods.updateProgress = async function(progress, scrollPos, timeSpent) {
-  this.readingProgress = Math.max(this.readingProgress, progress);
-  this.scrollPosition = scrollPos;
-  this.timeSpent += timeSpent;
+  const progressValue = Math.max(0, Math.min(100, Number(progress) || 0));
+  const scrollValue = Number(scrollPos) || 0;
+  const deltaSeconds = Math.max(0, Math.min(300, Number(timeSpent) || 0));
+
+  this.readingProgress = Math.max(this.readingProgress, progressValue);
+  this.scrollPosition = scrollValue;
+  this.timeSpent += deltaSeconds;
   this.lastReadAt = new Date();
   this.readCount++;
 
-  if (progress >= 90 && !this.completedReading) {
+  if (progressValue >= 90 && !this.completedReading) {
     this.completedReading = true;
   }
 

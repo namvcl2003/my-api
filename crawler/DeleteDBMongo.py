@@ -1,50 +1,47 @@
+import os
+
 from pymongo import MongoClient
 
-# ==============================
-#  Kết nối MongoDB
-# ==============================
-MONGODB_CONNECTION = "mongodb+srv://namvn18800_db:0968271051Tn@cluster0.omaivak.mongodb.net/"
+
+def load_env_file(path: str = ".env") -> None:
+    if not os.path.exists(path):
+        return
+    with open(path, "r", encoding="utf-8") as file:
+        for raw_line in file:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+load_env_file()
+MONGODB_CONNECTION = os.getenv("MONGODB_URI")
+if not MONGODB_CONNECTION:
+    raise RuntimeError("Thiếu MONGODB_URI — đặt trong file .env (cùng thư mục my-api/).")
 
 client = MongoClient(MONGODB_CONNECTION)
-
-# Tên database và collection
-db = client["news_database"]
+db = client[os.getenv("MONGODB_DATABASE", "news_database")]
 collection = db["news_articles"]
 
-# ==============================
-#  Timestamp cần xóa
-# ==============================
-DELETE_BEFORE = "2025-11-20 00:00:00"
 
 def main():
-    print("🔍 Đang kiểm tra dữ liệu cần xoá...")
+    total = collection.count_documents({})
+    print(f"Hien co {total} bai bao trong database.")
 
-    # Đếm số lượng document cần xóa
-    to_delete_count = collection.count_documents({
-        "crawl_timestamp": {"$lt": DELETE_BEFORE}
-    })
-
-    print(f"📌 Tổng số document sẽ bị xóa: {to_delete_count}")
-
-    if to_delete_count == 0:
-        print("✔ Không có dữ liệu nào cần xoá.")
+    if total == 0:
+        print("Database da trong, khong can xoa.")
         return
 
-    confirm = input("❗ Bạn có chắc chắn muốn xoá? (yes/no): ")
-
+    confirm = input(f"Xac nhan xoa TOAN BO {total} bai bao? (yes/no): ").strip()
     if confirm.lower() != "yes":
-        print("❌ Hủy xoá.")
+        print("Huy xoa.")
         return
 
-    # ==============================
-    #  Thực hiện xoá
-    # ==============================
-    result = collection.delete_many({
-    "crawl_timestamp": {"$lt": DELETE_BEFORE}
-})
+    result = collection.delete_many({})
+    print(f"Da xoa {result.deleted_count} bai bao.")
+    print("Hoan tat. Co the crawl du lieu moi.")
 
-    print(f"🗑 Đã xoá {result.deleted_count} document.")
-    print("🎉 Hoàn tất!")
 
 if __name__ == "__main__":
     main()

@@ -2,6 +2,14 @@
 
 const mongoose = require('mongoose');
 
+// Mongoose Map không cho phép key chứa dấu "." (xung đột với cú pháp field path của MongoDB) —
+// một số category/source/tag thật trong DB có dấu chấm (vd "công an tp.hcm"), nên phải thay
+// thế trước khi dùng làm key. Dùng ở CẢ nơi ghi (applyInterestSignal) lẫn nơi đọc
+// (recommendationService.js) để tra cứu khớp đúng key đã lưu.
+function sanitizeMapKey(key) {
+  return typeof key === 'string' ? key.replace(/\./g, '·') : key;
+}
+
 const userPreferenceSchema = new mongoose.Schema({
   userId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -59,31 +67,38 @@ const userPreferenceSchema = new mongoose.Schema({
 });
 
 // Update interests based on user behavior
-userPreferenceSchema.methods.updateInterests = async function(articleData, interactionType, weight = 1) {
+// Cập nhật điểm sở thích trong bộ nhớ, không ghi DB — dùng khi cần dồn nhiều tín hiệu (đọc,
+// reaction, bookmark...) lại rồi chỉ save() 1 lần duy nhất (xem updateFromHistory bên dưới),
+// tránh hàng trăm lượt ghi DB tuần tự mỗi khi tính lại hồ sơ sở thích.
+userPreferenceSchema.methods.applyInterestSignal = function(articleData, weight = 1) {
   const { category, source, tags = [] } = articleData;
 
-  // Update category interest
   if (category) {
-    const currentScore = this.categoryInterests.get(category) || 50;
+    const key = sanitizeMapKey(category);
+    const currentScore = this.categoryInterests.get(key) || 50;
     const newScore = Math.min(100, Math.max(0, currentScore + (weight * 5)));
-    this.categoryInterests.set(category, newScore);
+    this.categoryInterests.set(key, newScore);
   }
 
-  // Update source interest
   if (source) {
-    const currentScore = this.sourceInterests.get(source) || 50;
+    const key = sanitizeMapKey(source);
+    const currentScore = this.sourceInterests.get(key) || 50;
     const newScore = Math.min(100, Math.max(0, currentScore + (weight * 3)));
-    this.sourceInterests.set(source, newScore);
+    this.sourceInterests.set(key, newScore);
   }
 
-  // Update tag interests
   for (const tag of tags) {
-    const currentScore = this.tagInterests.get(tag) || 50;
+    const key = sanitizeMapKey(tag);
+    const currentScore = this.tagInterests.get(key) || 50;
     const newScore = Math.min(100, Math.max(0, currentScore + (weight * 2)));
-    this.tagInterests.set(tag, newScore);
+    this.tagInterests.set(key, newScore);
   }
 
   this.behavior.lastUpdated = Date.now();
+};
+
+userPreferenceSchema.methods.updateInterests = async function(articleData, interactionType, weight = 1) {
+  this.applyInterestSignal(articleData, weight);
   return this.save();
 };
 
@@ -151,42 +166,46 @@ userPreferenceSchema.statics.updateFromHistory = async function(userId) {
   // Get bookmarks
   const bookmarks = await Bookmark.find({ userId }).lean();
 
-  // Update from reading history
+  // Update from reading history — chỉ tính trong bộ nhớ, không save() từng bài (xem
+  // applyInterestSignal).
   for (const item of history) {
     if (item.articleData) {
       const weight = item.completed ? 1.5 : 1.0;
-      await preferences.updateInterests(item.articleData, 'read', weight);
+      preferences.applyInterestSignal(item.articleData, weight);
     }
   }
 
-  // Update from reactions (higher weight for positive reactions)
+  // Update from reactions (higher weight for positive reactions) — gộp thành 1 query duy
+  // nhất thay vì gọi Article.findById tuần tự cho từng reaction (N+1).
   const Article = mongoose.model('Article');
+  const reactionArticleIds = [...new Set(reactions.map(r => r.articleId).filter(Boolean))];
+  const reactionArticles = reactionArticleIds.length
+    ? await Article.find({ _id: { $in: reactionArticleIds } })
+        .select('category source tags')
+        .lean()
+    : [];
+  const articleById = new Map(reactionArticles.map(a => [String(a._id), a]));
+
   for (const reaction of reactions) {
     let weight = 1.0;
     if (reaction.reactionType === 'like') weight = 2.0;
     if (reaction.reactionType === 'love') weight = 3.0;
     if (reaction.reactionType === 'dislike') weight = -2.0;
 
-    // Fetch article data for reactions
-    try {
-      const article = await Article.findById(reaction.articleId).lean();
-      if (article) {
-        const articleData = {
-          category: article.category,
-          source: article.source,
-          tags: article.tags || []
-        };
-        await preferences.updateInterests(articleData, 'reaction', weight);
-      }
-    } catch (err) {
-      console.warn(`Failed to fetch article ${reaction.articleId} for reaction:`, err.message);
+    const article = articleById.get(String(reaction.articleId));
+    if (article) {
+      preferences.applyInterestSignal({
+        category: article.category,
+        source: article.source,
+        tags: article.tags || []
+      }, weight);
     }
   }
 
   // Update from bookmarks (very high weight)
   for (const bookmark of bookmarks) {
     if (bookmark.articleData) {
-      await preferences.updateInterests(bookmark.articleData, 'bookmark', 3.0);
+      preferences.applyInterestSignal(bookmark.articleData, 3.0);
     }
   }
 
@@ -205,3 +224,4 @@ userPreferenceSchema.statics.updateFromHistory = async function(userId) {
 const UserPreference = mongoose.model('UserPreference', userPreferenceSchema);
 
 module.exports = UserPreference;
+module.exports.sanitizeMapKey = sanitizeMapKey;

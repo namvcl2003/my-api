@@ -1,11 +1,12 @@
 // scripts/add-random-views.js
 // Script: Thêm random view_count (100-5000) vào mỗi bài báo
 
+require('dotenv').config();
 const mongoose = require('mongoose');
 const Article = require('../models/Article');
 
-const MONGODB_URI = process.env.MONGODB_URI ||
-  "mongodb+srv://namvn18800_db:0968271051Tn@cluster0.omaivak.mongodb.net/";
+const MONGODB_URI = process.env.MONGODB_URI;
+if (!MONGODB_URI) throw new Error('Thiếu MONGODB_URI — đặt trong file .env');
 
 // Random number between min and max (inclusive)
 function getRandomInt(min, max) {

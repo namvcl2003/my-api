@@ -1,0 +1,342 @@
+[
+  {
+    "personaId": "persona-01",
+    "label": "Độc giả quan tâm Giải trí + Quốc tế",
+    "userId": "6a696654c18f8e1ddc381ce1",
+    "categories": [
+      {
+        "category": "Giải trí",
+        "weight": 0.7
+      },
+      {
+        "category": "Quốc tế",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-02",
+    "label": "Độc giả quan tâm Kinh tế + Thời sự",
+    "userId": "6a696655c18f8e1ddc381cee",
+    "categories": [
+      {
+        "category": "Kinh tế",
+        "weight": 0.7
+      },
+      {
+        "category": "Thời sự",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-03",
+    "label": "Độc giả quan tâm Giáo dục + Sức khỏe",
+    "userId": "6a696655c18f8e1ddc381cf8",
+    "categories": [
+      {
+        "category": "Giáo dục",
+        "weight": 0.7
+      },
+      {
+        "category": "Sức khỏe",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-04",
+    "label": "Độc giả quan tâm Quốc tế + Khoa học",
+    "userId": "6a696656c18f8e1ddc381d02",
+    "categories": [
+      {
+        "category": "Quốc tế",
+        "weight": 0.7
+      },
+      {
+        "category": "Khoa học",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-05",
+    "label": "Độc giả quan tâm Thời sự + Pháp luật",
+    "userId": "6a696656c18f8e1ddc381d0c",
+    "categories": [
+      {
+        "category": "Thời sự",
+        "weight": 0.7
+      },
+      {
+        "category": "Pháp luật",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-06",
+    "label": "Độc giả quan tâm Sức khỏe + Giải trí",
+    "userId": "6a696656c18f8e1ddc381d12",
+    "categories": [
+      {
+        "category": "Sức khỏe",
+        "weight": 0.7
+      },
+      {
+        "category": "Giải trí",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-07",
+    "label": "Độc giả quan tâm Khoa học + Kinh tế",
+    "userId": "6a696656c18f8e1ddc381d19",
+    "categories": [
+      {
+        "category": "Khoa học",
+        "weight": 0.7
+      },
+      {
+        "category": "Kinh tế",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-08",
+    "label": "Độc giả quan tâm Pháp luật + Giáo dục",
+    "userId": "6a696657c18f8e1ddc381d1f",
+    "categories": [
+      {
+        "category": "Pháp luật",
+        "weight": 0.7
+      },
+      {
+        "category": "Giáo dục",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-09",
+    "label": "Độc giả quan tâm Giải trí + Quốc tế",
+    "userId": "6a696657c18f8e1ddc381d26",
+    "categories": [
+      {
+        "category": "Giải trí",
+        "weight": 0.7
+      },
+      {
+        "category": "Quốc tế",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-10",
+    "label": "Độc giả quan tâm Kinh tế + Thời sự",
+    "userId": "6a696657c18f8e1ddc381d2b",
+    "categories": [
+      {
+        "category": "Kinh tế",
+        "weight": 0.7
+      },
+      {
+        "category": "Thời sự",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-11",
+    "label": "Độc giả quan tâm Giáo dục + Sức khỏe",
+    "userId": "6a696658c18f8e1ddc381d31",
+    "categories": [
+      {
+        "category": "Giáo dục",
+        "weight": 0.7
+      },
+      {
+        "category": "Sức khỏe",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-12",
+    "label": "Độc giả quan tâm Quốc tế + Khoa học",
+    "userId": "6a696658c18f8e1ddc381d38",
+    "categories": [
+      {
+        "category": "Quốc tế",
+        "weight": 0.7
+      },
+      {
+        "category": "Khoa học",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-13",
+    "label": "Độc giả quan tâm Thời sự + Pháp luật",
+    "userId": "6a696658c18f8e1ddc381d3e",
+    "categories": [
+      {
+        "category": "Thời sự",
+        "weight": 0.7
+      },
+      {
+        "category": "Pháp luật",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-14",
+    "label": "Độc giả quan tâm Sức khỏe + Giải trí",
+    "userId": "6a696658c18f8e1ddc381d45",
+    "categories": [
+      {
+        "category": "Sức khỏe",
+        "weight": 0.7
+      },
+      {
+        "category": "Giải trí",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-15",
+    "label": "Độc giả quan tâm Khoa học + Kinh tế",
+    "userId": "6a696659c18f8e1ddc381d4c",
+    "categories": [
+      {
+        "category": "Khoa học",
+        "weight": 0.7
+      },
+      {
+        "category": "Kinh tế",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-16",
+    "label": "Độc giả quan tâm Pháp luật + Giáo dục",
+    "userId": "6a696659c18f8e1ddc381d51",
+    "categories": [
+      {
+        "category": "Pháp luật",
+        "weight": 0.7
+      },
+      {
+        "category": "Giáo dục",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-17",
+    "label": "Độc giả quan tâm Giải trí + Quốc tế",
+    "userId": "6a696659c18f8e1ddc381d55",
+    "categories": [
+      {
+        "category": "Giải trí",
+        "weight": 0.7
+      },
+      {
+        "category": "Quốc tế",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-18",
+    "label": "Độc giả quan tâm Kinh tế + Thời sự",
+    "userId": "6a69665ac18f8e1ddc381d59",
+    "categories": [
+      {
+        "category": "Kinh tế",
+        "weight": 0.7
+      },
+      {
+        "category": "Thời sự",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-19",
+    "label": "Độc giả quan tâm Giáo dục + Sức khỏe",
+    "userId": "6a69665ac18f8e1ddc381d5d",
+    "categories": [
+      {
+        "category": "Giáo dục",
+        "weight": 0.7
+      },
+      {
+        "category": "Sức khỏe",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  },
+  {
+    "personaId": "persona-20",
+    "label": "Độc giả quan tâm Quốc tế + Khoa học",
+    "userId": "6a69665ac18f8e1ddc381d61",
+    "categories": [
+      {
+        "category": "Quốc tế",
+        "weight": 0.7
+      },
+      {
+        "category": "Khoa học",
+        "weight": 0.3
+      }
+    ],
+    "positiveArticleCount": 15,
+    "negativeArticleCount": 10
+  }
+]

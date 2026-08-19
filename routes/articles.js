@@ -267,7 +267,181 @@
 
 const express = require('express');
 const router = express.Router();
+const crypto = require('crypto');
 const Article = require('../models/Article');
+const CrawlQueue = require('../models/CrawlQueue');
+const RecommendationEvent = require('../models/RecommendationEvent');
+const ArticleComment = require('../models/ArticleComment');
+const { authMiddleware, optionalAuth } = require('../middleware/auth');
+const NewsReRanker = require('../services/newsReRanker');
+const SemanticEncoder = require('../services/semanticEncoderService');
+const ReadingHistory = require('../models/ReadingHistory');
+
+const VALID_SOURCES = ['dantri', 'vnexpress', 'vietnamnet', 'tuoitre', 'thanhnien'];
+
+// Simple in-memory cache for homepage feed (heavy aggregate pipeline)
+// TTL nâng tạm thời từ 3 phút lên 20 phút — ưu tiên ổn định cho demo, aggregate pipeline vẫn còn
+// chậm (>10s) khi có nhiều request đồng thời tranh pool kết nối Mongo (đang điều tra riêng, xem
+// [[services/twoTowerRecommendationService.js]]). TTL dài hơn giúp 1 lần tải "nguội" phục vụ được
+// suốt buổi demo thay vì mỗi 3 phút lại phải chịu rủi ro tải chậm lại. Hạ lại về giá trị cũ sau
+// khi xử lý xong gốc rễ hiệu năng.
+const _homeCache = { data: null, ts: 0 };
+const HOME_CACHE_TTL = 20 * 60 * 1000; // 20 phút (tạm — xem comment trên)
+const _semanticResultCache = new Map();
+const SEMANTIC_RESULT_CACHE_TTL = Number(process.env.SEMANTIC_RESULT_CACHE_TTL_MS || 2 * 60 * 1000);
+const SEMANTIC_RESULT_CACHE_MAX = Number(process.env.SEMANTIC_RESULT_CACHE_SIZE || 120);
+
+function escapeRegex(value = '') {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeSearchText(value = '') {
+  return String(value).trim().replace(/\s+/g, ' ');
+}
+
+function sanitizeComment(comment) {
+  const obj = comment.toObject ? comment.toObject() : comment;
+  const user = obj.userId && typeof obj.userId === 'object'
+    ? {
+        _id: obj.userId._id?.toString?.() || obj.userId._id,
+        name: obj.userId.name || 'Người dùng',
+        avatar: obj.userId.avatar || null,
+        role: obj.userId.role || 'user',
+      }
+    : null;
+
+  return {
+    _id: obj._id?.toString?.() || obj._id,
+    articleId: obj.articleId,
+    parentId: obj.parentId?.toString?.() || obj.parentId || null,
+    content: obj.status === 'deleted' ? 'Bình luận đã bị xóa' : obj.content,
+    status: obj.status,
+    likeCount: obj.likeCount || 0,
+    replyCount: obj.replyCount || 0,
+    createdAt: obj.createdAt,
+    updatedAt: obj.updatedAt,
+    user,
+    replies: [],
+  };
+}
+
+function toDateValue(value) {
+  if (!value) return new Date(0);
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? new Date(0) : date;
+}
+
+function scoreRelatedArticle(current, candidate) {
+  const currentTags = new Set((current.tags || []).map(tag => String(tag).toLowerCase()));
+  const candidateTags = (candidate.tags || []).map(tag => String(tag).toLowerCase());
+  const tagMatches = candidateTags.filter(tag => currentTags.has(tag)).length;
+  const sameCategory = current.category && candidate.category && current.category === candidate.category;
+  const sameSource = current.source && candidate.source && current.source === candidate.source;
+  const sameEvent = current.event_id && candidate.event_id &&
+    String(current.event_id) === String(candidate.event_id);
+
+  const publishedAt = toDateValue(candidate.published_at || candidate.publish_date || candidate.crawl_timestamp);
+  const ageHours = Math.max(0, (Date.now() - publishedAt.getTime()) / 36e5);
+  const recencyScore = Math.max(0, 1 - Math.min(ageHours, 168) / 168);
+  const popularityScore = Math.min(1, Math.log1p(Number(candidate.view_count || 0)) / Math.log1p(500));
+  const qualityScore = Math.min(1, Number(candidate.quality_score || 0) / 100);
+
+  return (
+    (sameEvent ? 10 : 0) +
+    tagMatches * 4 +
+    (sameCategory ? 5 : 0) +
+    (sameSource ? 0.75 : 0) +
+    recencyScore * 1.5 +
+    popularityScore * 1.2 +
+    qualityScore
+  );
+}
+
+function pushSuggestion(list, seen, item) {
+  const text = normalizeSearchText(item?.text);
+  if (!text || text.length < 2) return;
+  const key = text.toLowerCase();
+  if (seen.has(key)) return;
+  seen.add(key);
+  list.push({
+    text,
+    type: item.type || 'keyword',
+    count: Number(item.count || 0),
+  });
+}
+
+function buildSearchLabels(article) {
+  const labels = [];
+  const reasonCodes = [];
+
+  const publishedAt = article.published_at || article.discovered_at || article.createdAt;
+  const publishedTime = publishedAt ? new Date(publishedAt).getTime() : NaN;
+  const ageHours = Number.isFinite(publishedTime)
+    ? (Date.now() - publishedTime) / (1000 * 60 * 60)
+    : null;
+  const views = Number(article.view_count || 0);
+  const quality = Number(article.quality_score || 0);
+
+  labels.push({ text: 'Phù hợp ngữ nghĩa', type: 'semantic' });
+  reasonCodes.push('semantic_match');
+
+  if (ageHours !== null && ageHours <= 24) {
+    labels.push({ text: 'Tin mới', type: 'fresh' });
+    reasonCodes.push('fresh_news');
+  }
+  if (views >= 10) {
+    labels.push({ text: 'Được đọc nhiều', type: 'popular' });
+    reasonCodes.push('popular');
+  }
+  if (quality >= 90) {
+    labels.push({ text: 'Nguồn tốt', type: 'quality' });
+    reasonCodes.push('quality_article');
+  }
+
+  return { labels: labels.slice(0, 3), reasonCodes };
+}
+
+function semanticResultCacheKey({ q, page, limit, category, source, model }) {
+  return JSON.stringify({
+    q: normalizeSearchText(q).toLowerCase(),
+    page,
+    limit,
+    category: normalizeSearchText(category).toLowerCase(),
+    source: normalizeSearchText(source).toLowerCase(),
+    model,
+  });
+}
+
+function pruneSemanticResultCache() {
+  const now = Date.now();
+  for (const [key, value] of _semanticResultCache.entries()) {
+    if (value.expiresAt <= now) _semanticResultCache.delete(key);
+  }
+  while (_semanticResultCache.size > SEMANTIC_RESULT_CACHE_MAX) {
+    const oldestKey = _semanticResultCache.keys().next().value;
+    if (!oldestKey) break;
+    _semanticResultCache.delete(oldestKey);
+  }
+}
+
+const ATLAS_VECTOR_SEARCH_INDEX = process.env.ATLAS_VECTOR_SEARCH_INDEX
+  || 'article_semantic_vector_index';
+
+// Đăng ký index/field Atlas Vector Search theo từng model — khớp key với
+// SemanticEncoder.MODEL_REGISTRY (services/semanticEncoderService.js). Cho phép so sánh trực
+// tiếp 2 model embedding (bkai 768 chiều đang chạy thật vs AITeamVN 1024 chiều) mà không đụng
+// vào field/index của model đang chạy thật — mỗi model có field + index Atlas riêng hoàn toàn.
+const VECTOR_SEARCH_TARGETS = {
+  bkai: {
+    index: ATLAS_VECTOR_SEARCH_INDEX,
+    field: 'embedding',
+  },
+  aiteamvn: {
+    index: process.env.ATLAS_VECTOR_SEARCH_INDEX_AITEAMVN || 'article_semantic_vector_index_aiteamvn',
+    field: 'embedding_aiteamvn',
+  },
+};
+const DEFAULT_VECTOR_SEARCH_MODEL = 'bkai';
 
 /**
  * @swagger
@@ -296,12 +470,49 @@ const Article = require('../models/Article');
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
-router.get('/', async (req, res) => {
+router.get('/', optionalAuth, async (req, res) => {
   try {
-    const { category, source, search, date, page = 1, limit = 20, randomize } = req.query;
+    const { category, source, search, date, page = 1, limit = 20, randomize, includePending } = req.query;
+    // includePending chỉ có hiệu lực với tài khoản staff — chặn người đọc ẩn danh dùng query param
+    // này để đọc bài pending/rejected/unpublished/draft/scheduled mà không cần đăng nhập.
+    const isStaff = !!(req.user && ['admin', 'moderator', 'chief_editor'].includes(req.user.role));
+    const effectiveIncludePending = isStaff && includePending === 'true';
 
-    // 🎲 Trang chủ (không có filter) → bật randomize để trộn bài
-    const shouldRandomize = randomize === 'true' || (!category && !source && !search && !date);
+    // Trang chủ (không có filter) → bật randomize để trộn bài
+    const isHomepage = !category && !source && !search && !date && !effectiveIncludePending;
+    const shouldRandomize = randomize === 'true' || isHomepage;
+
+    // Loại bài user đã đọc khỏi trang chủ — chỉ áp cho đúng trang chủ (không áp khi lọc theo
+    // danh mục/tìm kiếm, vì đó là hành vi tra cứu chủ động, vẫn cần tìm lại được bài đã đọc).
+    // Khách vãng lai gửi id đã đọc (lưu local trên máy) qua query param; tài khoản đăng nhập
+    // dùng thêm ReadingHistory phía server — gộp cả 2 nguồn, khử trùng.
+    let excludeArticleIds = [];
+    if (isHomepage) {
+      const guestExcludeIds = String(req.query.excludeIds || '')
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean)
+        .slice(0, 100);
+      let userExcludeIds = [];
+      if (req.userId) {
+        const readHistory = await ReadingHistory.find({ userId: req.userId })
+          .select('articleId')
+          .lean();
+        userExcludeIds = readHistory.map((h) => h.articleId).filter(Boolean);
+      }
+      excludeArticleIds = [...new Set([...guestExcludeIds, ...userExcludeIds])];
+    }
+    const hasGuestExclude = !req.userId && excludeArticleIds.length > 0;
+
+    // Cache cho homepage feed vì aggregate pipeline rất nặng — chỉ dùng khi khách vãng lai
+    // chưa có bài nào cần loại trừ (nếu có, cache dùng chung 1 slot cho mọi khách sẽ trả nhầm
+    // kết quả đã lọc theo khách khác, hoặc bỏ sót exclude mới).
+    if (!req.userId && isHomepage && parseInt(page) === 1 && !hasGuestExclude) {
+      const now = Date.now();
+      if (_homeCache.data && (now - _homeCache.ts) < HOME_CACHE_TTL) {
+        return res.json(_homeCache.data);
+      }
+    }
 
     const result = await Article.findByFilters({
       category,
@@ -310,19 +521,276 @@ router.get('/', async (req, res) => {
       date,
       page: parseInt(page),
       limit: Math.min(100, parseInt(limit)),
-      randomize: shouldRandomize
-    });
+      randomize: shouldRandomize,
+      includePending: effectiveIncludePending
+    }, { excludeArticleIds });
 
-    res.json({
-      articles: result.articles,
-      ...result.pagination
-    });
+    let articles = result.articles;
+    if (req.userId && articles.length > 0) {
+      const recommendations = articles.map((article, index) => ({
+        article,
+        scores: {
+          adjusted: Number(article.ranking_score || article.quality_score || 0) + Math.max(0, articles.length - index),
+          final: Number(article.ranking_score || article.quality_score || 0),
+          model: 'homepage_ranker',
+        },
+      }));
+      const reranked = await NewsReRanker.rerank(req.userId, recommendations, {
+        limit: articles.length,
+        includeRead: false,
+      });
+      articles = reranked.map(item => item.article);
+    }
+
+    const payload = { articles, ...result.pagination };
+
+    if (!req.userId && isHomepage && parseInt(page) === 1 && !hasGuestExclude) {
+      _homeCache.data = payload;
+      _homeCache.ts = Date.now();
+    }
+
+    res.json(payload);
 
   } catch (error) {
     console.error('Error fetching articles:', error);
     res.status(500).json({
       error: 'Lỗi khi lấy danh sách bài viết',
       message: error.message
+    });
+  }
+});
+
+/**
+ * GET /api/articles/:id/related
+ * Return a stable set of related articles for the detail screen.
+ */
+router.get('/:id/related', async (req, res) => {
+  try {
+    const articleId = req.params.id;
+    const limit = Math.max(1, Math.min(10, parseInt(req.query.limit) || 5));
+    const current = await Article.findOne(
+      Article.publishableQuery({ _id: articleId })
+    ).lean();
+
+    if (!current) {
+      return res.status(404).json({ error: 'Không tìm thấy bài viết' });
+    }
+
+    const tagValues = (current.tags || [])
+      .map(tag => String(tag).trim())
+      .filter(Boolean)
+      .slice(0, 8);
+
+    const relevanceClauses = [];
+    if (current.event_id) relevanceClauses.push({ event_id: current.event_id });
+    if (current.category) relevanceClauses.push({ category: current.category });
+    if (tagValues.length) relevanceClauses.push({ tags: { $in: tagValues } });
+    if (current.source) relevanceClauses.push({ source: current.source });
+
+    const baseQuery = Article.publishableQuery({
+      _id: { $ne: articleId },
+      ...(relevanceClauses.length ? { $or: relevanceClauses } : {}),
+    });
+
+    const candidates = await Article.find(baseQuery)
+      .sort({ crawl_timestamp: -1, published_at: -1 })
+      .limit(Math.max(60, limit * 12))
+      .select('_id title summary category tags source is_manual image_url imageUrl publish_date published_at crawl_timestamp view_count quality_score event_id ai_summary')
+      .lean();
+
+    const selected = candidates
+      .map(article => ({
+        article,
+        score: scoreRelatedArticle(current, article),
+      }))
+      .sort((a, b) => b.score - a.score)
+      .map(item => item.article);
+
+    const seen = new Set(selected.map(article => String(article._id)));
+    if (selected.length < limit) {
+      const fillers = await Article.find(Article.publishableQuery({
+        _id: { $nin: [articleId, ...Array.from(seen)] },
+      }))
+        .sort({ crawl_timestamp: -1, published_at: -1, view_count: -1 })
+        .limit(limit - selected.length)
+        .select('_id title summary category tags source is_manual image_url imageUrl publish_date published_at crawl_timestamp view_count quality_score event_id ai_summary')
+        .lean();
+      selected.push(...fillers);
+    }
+
+    res.json({
+      articles: selected.slice(0, limit),
+      total: selected.length,
+      strategy: 'event_tag_category_recency_popularity_quality',
+    });
+  } catch (error) {
+    console.error('Error fetching related articles:', error);
+    res.status(500).json({
+      error: 'Lỗi lấy bài viết liên quan',
+      message: error.message,
+    });
+  }
+});
+
+router.get('/:id/comments', async (req, res) => {
+  try {
+    const articleId = req.params.id;
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
+    const skip = (page - 1) * limit;
+
+    const articleExists = await Article.exists(Article.publishableQuery({ _id: articleId }));
+    if (!articleExists) {
+      return res.status(404).json({ error: 'Không tìm thấy bài viết' });
+    }
+
+    const filter = {
+      articleId,
+      parentId: null,
+      status: { $in: ['visible', 'deleted'] },
+    };
+
+    const [parents, total] = await Promise.all([
+      ArticleComment.find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .populate('userId', 'name avatar role')
+        .lean(),
+      ArticleComment.countDocuments(filter),
+    ]);
+
+    const parentIds = parents.map((item) => item._id);
+    const replies = parentIds.length
+      ? await ArticleComment.find({
+          articleId,
+          parentId: { $in: parentIds },
+          status: { $in: ['visible', 'deleted'] },
+        })
+          .sort({ createdAt: 1 })
+          .populate('userId', 'name avatar role')
+          .lean()
+      : [];
+
+    const replyMap = new Map();
+    for (const reply of replies) {
+      const key = reply.parentId?.toString();
+      if (!key) continue;
+      if (!replyMap.has(key)) replyMap.set(key, []);
+      replyMap.get(key).push(sanitizeComment(reply));
+    }
+
+    const comments = parents.map((comment) => {
+      const item = sanitizeComment(comment);
+      item.replies = replyMap.get(comment._id.toString()) || [];
+      return item;
+    });
+
+    res.json({
+      comments,
+      total,
+      page,
+      totalPages: Math.ceil(total / limit),
+      hasMore: page * limit < total,
+    });
+  } catch (error) {
+    console.error('Error fetching article comments:', error);
+    res.status(500).json({
+      error: 'Lỗi lấy bình luận',
+      message: error.message,
+    });
+  }
+});
+
+router.post('/:id/comments', authMiddleware, async (req, res) => {
+  try {
+    const articleId = req.params.id;
+    const content = String(req.body.content || '').trim();
+    const parentId = req.body.parentId ? String(req.body.parentId) : null;
+
+    if (!content) {
+      return res.status(400).json({ error: 'Bình luận không được để trống' });
+    }
+    if (content.length > 1000) {
+      return res.status(400).json({ error: 'Bình luận không được quá 1000 ký tự' });
+    }
+
+    const articleExists = await Article.exists(Article.publishableQuery({ _id: articleId }));
+    if (!articleExists) {
+      return res.status(404).json({ error: 'Không tìm thấy bài viết' });
+    }
+
+    let parent = null;
+    if (parentId) {
+      parent = await ArticleComment.findOne({
+        _id: parentId,
+        articleId,
+        parentId: null,
+        status: { $ne: 'hidden' },
+      });
+      if (!parent) {
+        return res.status(404).json({ error: 'Không tìm thấy bình luận gốc' });
+      }
+    }
+
+    const comment = await ArticleComment.create({
+      articleId,
+      userId: req.user._id,
+      parentId: parent ? parent._id : null,
+      content,
+    });
+
+    if (parent) {
+      await ArticleComment.findByIdAndUpdate(parent._id, { $inc: { replyCount: 1 } });
+    }
+
+    const populated = await ArticleComment.findById(comment._id)
+      .populate('userId', 'name avatar role')
+      .lean();
+
+    RecommendationEvent.create({
+      userId: req.user._id,
+      articleId,
+      eventType: 'comment',
+      source: 'article_detail',
+      recommendationModel: 'behavior_log',
+      context: { parentId: parentId || null },
+    }).catch(() => {});
+
+    res.status(201).json({
+      comment: sanitizeComment(populated),
+    });
+  } catch (error) {
+    console.error('Error creating article comment:', error);
+    res.status(500).json({
+      error: 'Lỗi gửi bình luận',
+      message: error.message,
+    });
+  }
+});
+
+router.post('/:id/comments/:commentId/report', authMiddleware, async (req, res) => {
+  try {
+    const { commentId, id: articleId } = req.params;
+    // Điều kiện reportedBy: {$ne} đảm bảo atomic — chỉ khớp (và chỉ tăng reportCount) nếu
+    // user này CHƯA báo cáo bình luận này, chặn 1 tài khoản gọi lặp lại để đẩy count giả tạo.
+    const comment = await ArticleComment.findOneAndUpdate(
+      { _id: commentId, articleId, status: 'visible', reportedBy: { $ne: req.user._id } },
+      { $inc: { reportCount: 1 }, $push: { reportedBy: req.user._id } },
+      { new: true }
+    );
+    if (!comment) {
+      const exists = await ArticleComment.exists({ _id: commentId, articleId, status: 'visible' });
+      if (!exists) return res.status(404).json({ error: 'Không tìm thấy bình luận' });
+      // Đã báo cáo trước đó — trả success để idempotent, không cho báo cáo lặp lại tăng thêm count
+      return res.json({ success: true, alreadyReported: true });
+    }
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Error reporting comment:', error);
+    res.status(500).json({
+      error: 'Lỗi báo cáo bình luận',
+      message: error.message,
     });
   }
 });
@@ -353,16 +821,22 @@ router.get('/', async (req, res) => {
  *       500:
  *         description: Lỗi server
  */
-router.get('/:id', async (req, res) => {
+router.get('/:id', optionalAuth, async (req, res) => {
   try {
     const articleId = req.params.id;
+    // includePending chỉ có hiệu lực với tài khoản staff — xem ghi chú ở GET /
+    const isStaff = !!(req.user && ['admin', 'moderator', 'chief_editor'].includes(req.user.role));
+    const includePending = isStaff && req.query.includePending === 'true';
     console.log(`📖 Fetching article: ${articleId}`);
 
     // ⚡ Method 1: Atomic increment + fetch
-    const article = await Article.findByIdAndUpdate(
-      articleId,
+    const query = includePending
+      ? { _id: articleId }
+      : Article.publishableQuery({ _id: articleId });
+    const article = await Article.findOneAndUpdate(
+      query,
       { $inc: { view_count: 1 } },
-      { new: true } // Trả về document SAU khi increment
+      { new: true, select: Article.PUBLIC_FIELD_EXCLUSION } // Trả về document SAU khi increment, ẩn field nội bộ tòa soạn
     );
 
     if (!article) {
@@ -382,6 +856,483 @@ router.get('/:id', async (req, res) => {
     res.status(500).json({
       error: 'Lỗi khi lấy bài viết',
       message: error.message
+    });
+  }
+});
+
+// GET /api/articles/search/suggestions?q=...
+router.get('/search/suggestions', async (req, res) => {
+  try {
+    const q = normalizeSearchText(req.query.q || req.query.query || '');
+    const limit = Math.min(12, Math.max(1, parseInt(req.query.limit) || 8));
+
+    if (q.length < 2) {
+      return res.json({ suggestions: [] });
+    }
+
+    const regex = new RegExp(escapeRegex(q), 'i');
+    const query = Article.publishableQuery({
+      $or: [
+        { title: regex },
+        { category: regex },
+        { tags: regex },
+        { source: regex },
+      ],
+    });
+
+    const articles = await Article.find(query)
+      .sort({ view_count: -1, crawl_timestamp: -1 })
+      .limit(40)
+      .select('title category tags source view_count')
+      .lean();
+
+    const suggestions = [];
+    const seen = new Set();
+
+    for (const article of articles) {
+      const title = normalizeSearchText(article.title);
+      if (title && title.toLowerCase().includes(q.toLowerCase())) {
+        pushSuggestion(suggestions, seen, {
+          text: title,
+          type: 'article',
+          count: article.view_count || 0,
+        });
+      }
+
+      if (article.category && regex.test(article.category)) {
+        pushSuggestion(suggestions, seen, {
+          text: article.category,
+          type: 'category',
+          count: 1,
+        });
+      }
+
+      for (const tag of article.tags || []) {
+        if (regex.test(tag)) {
+          pushSuggestion(suggestions, seen, {
+            text: tag,
+            type: 'tag',
+            count: 1,
+          });
+        }
+      }
+
+      if (suggestions.length >= limit) break;
+    }
+
+    res.json({ suggestions: suggestions.slice(0, limit), query: q });
+  } catch (error) {
+    console.error('Error getting search suggestions:', error);
+    res.status(500).json({
+      error: 'Lỗi lấy gợi ý tìm kiếm',
+      message: error.message
+    });
+  }
+});
+
+// GET /api/articles/search/trending
+router.get('/search/trending', async (req, res) => {
+  try {
+    const limit = Math.min(20, Math.max(1, parseInt(req.query.limit) || 12));
+    const baseMatch = Article.publishableQuery({});
+
+    const [tagRows, categoryRows, titleRows] = await Promise.all([
+      Article.aggregate([
+        { $match: baseMatch },
+        { $unwind: '$tags' },
+        { $match: { tags: { $type: 'string', $ne: '' } } },
+        { $group: { _id: '$tags', count: { $sum: 1 } } },
+        { $sort: { count: -1 } },
+        { $limit: limit },
+      ]),
+      Article.aggregate([
+        { $match: baseMatch },
+        { $group: { _id: '$category', count: { $sum: 1 } } },
+        { $sort: { count: -1 } },
+        { $limit: 8 },
+      ]),
+      Article.find(baseMatch)
+        .sort({ view_count: -1, crawl_timestamp: -1 })
+        .limit(5)
+        .select('title view_count')
+        .lean(),
+    ]);
+
+    const suggestions = [];
+    const seen = new Set();
+    for (const row of tagRows) {
+      pushSuggestion(suggestions, seen, {
+        text: row._id,
+        type: 'tag',
+        count: row.count,
+      });
+    }
+    for (const row of categoryRows) {
+      pushSuggestion(suggestions, seen, {
+        text: row._id || 'Khác',
+        type: 'category',
+        count: row.count,
+      });
+    }
+    for (const article of titleRows) {
+      pushSuggestion(suggestions, seen, {
+        text: article.title,
+        type: 'article',
+        count: article.view_count || 0,
+      });
+    }
+
+    res.json({ suggestions: suggestions.slice(0, limit) });
+  } catch (error) {
+    console.error('Error getting trending search suggestions:', error);
+    res.status(500).json({
+      error: 'Lỗi lấy chủ đề tìm kiếm thịnh hành',
+      message: error.message
+    });
+  }
+});
+
+// GET /api/articles/search/history - recent authenticated user search queries
+router.get('/search/history', authMiddleware, async (req, res) => {
+  try {
+    const limit = Math.min(20, Math.max(1, parseInt(req.query.limit) || 10));
+    const rows = await RecommendationEvent.aggregate([
+      {
+        $match: {
+          userId: req.userId,
+          source: 'search',
+          'context.query': { $type: 'string', $ne: '' },
+        }
+      },
+      { $sort: { occurredAt: -1 } },
+      {
+        $group: {
+          _id: '$context.query',
+          lastSearchedAt: { $first: '$occurredAt' },
+          count: { $sum: 1 },
+        }
+      },
+      { $sort: { lastSearchedAt: -1 } },
+      { $limit: limit },
+    ]);
+
+    res.json({
+      suggestions: rows.map(row => ({
+        text: row._id,
+        type: 'history',
+        count: row.count,
+        lastSearchedAt: row.lastSearchedAt,
+      })),
+    });
+  } catch (error) {
+    console.error('Error getting search history:', error);
+    res.status(500).json({
+      error: 'Lỗi lấy lịch sử tìm kiếm',
+      message: error.message,
+    });
+  }
+});
+
+// POST /api/articles/search/click - log a clicked semantic search result
+router.post('/search/click', authMiddleware, async (req, res) => {
+  try {
+    const {
+      articleId,
+      query,
+      sessionId,
+      position,
+      recommendationScore,
+      recommendationModel = 'atlas_vector_semantic_hybrid',
+      reasonCodes = [],
+      category,
+      articleSource,
+    } = req.body;
+
+    if (!articleId || !query) {
+      return res.status(400).json({ error: 'Thiếu articleId hoặc query' });
+    }
+
+    await RecommendationEvent.create({
+      userId: req.userId,
+      articleId,
+      eventType: 'click',
+      sessionId,
+      position,
+      recommendationScore,
+      recommendationModel,
+      source: 'search',
+      context: {
+        query,
+        category,
+        articleSource,
+        reasonCodes,
+      },
+    });
+
+    res.status(201).json({ success: true });
+  } catch (error) {
+    console.error('Error logging search click:', error);
+    res.status(500).json({
+      error: 'Không thể ghi nhận click tìm kiếm',
+      message: error.message,
+    });
+  }
+});
+
+// GET /api/articles/search/semantic/status - lightweight encoder/cache diagnostics
+router.get('/search/semantic/status', async (req, res) => {
+  res.json({
+    index: ATLAS_VECTOR_SEARCH_INDEX,
+    vectorSearchTargets: VECTOR_SEARCH_TARGETS,
+    defaultModel: DEFAULT_VECTOR_SEARCH_MODEL,
+    encoder: SemanticEncoder.stats(),
+    resultCache: {
+      size: _semanticResultCache.size,
+      ttlMs: SEMANTIC_RESULT_CACHE_TTL,
+      maxSize: SEMANTIC_RESULT_CACHE_MAX,
+    },
+  });
+});
+
+// GET /api/articles/search/semantic?q=...&model=bkai|aiteamvn
+router.get('/search/semantic', optionalAuth, async (req, res) => {
+  const q = normalizeSearchText(req.query.q || req.query.query || '');
+  const page = Math.max(1, parseInt(req.query.page) || 1);
+  const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
+  const category = normalizeSearchText(req.query.category || '');
+  const source = normalizeSearchText(req.query.source || '');
+  // Chọn model embedding — mặc định 'bkai' (đang chạy thật cho toàn bộ người dùng). 'aiteamvn'
+  // chỉ dùng để so sánh (báo cáo/đánh giá nội bộ), không đổi mặc định của app để không ảnh hưởng
+  // trải nghiệm thật trong lúc model mới còn đang trong giai đoạn đánh giá.
+  const modelKey = VECTOR_SEARCH_TARGETS[req.query.model] ? req.query.model : DEFAULT_VECTOR_SEARCH_MODEL;
+  const vectorTarget = VECTOR_SEARCH_TARGETS[modelKey];
+
+  if (q.length < 2) {
+    return res.status(400).json({
+      error: 'Từ khóa tìm kiếm phải có ít nhất 2 ký tự'
+    });
+  }
+
+  try {
+    const resultCacheKey = semanticResultCacheKey({ q, page, limit, category, source, model: modelKey });
+    if (!req.userId) {
+      pruneSemanticResultCache();
+      const cached = _semanticResultCache.get(resultCacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return res.json({
+          ...cached.payload,
+          semanticResultCacheHit: true,
+        });
+      }
+    }
+
+    const encoded = await SemanticEncoder.encode(q, modelKey);
+    const now = new Date();
+    const searchSessionId = `search_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const candidateLimit = Math.min(200, Math.max(limit * 5, 60));
+
+    const postMatch = Article.publishableQuery({
+      [vectorTarget.field]: { $exists: true, $type: 'array', $ne: [] },
+      homepage_hidden: { $ne: true },
+    });
+    if (category && category !== 'Tất cả') {
+      postMatch.category = category;
+    }
+    if (source && VALID_SOURCES.includes(source)) {
+      postMatch.source = source;
+    }
+
+    const pipeline = [
+      {
+        $vectorSearch: {
+          index: vectorTarget.index,
+          path: vectorTarget.field,
+          queryVector: encoded.embedding,
+          numCandidates: Math.max(candidateLimit * 4, 120),
+          limit: candidateLimit,
+        }
+      },
+      {
+        $addFields: {
+          semantic_score: { $meta: 'vectorSearchScore' },
+        }
+      },
+      { $match: postMatch },
+      {
+        $addFields: {
+          effective_date: {
+            $ifNull: [
+              '$published_at',
+              {
+                $ifNull: [
+                  '$discovered_at',
+                  {
+                    $dateFromString: {
+                      dateString: '$crawl_timestamp',
+                      format: '%Y-%m-%d %H:%M:%S',
+                      onError: '$createdAt',
+                      onNull: '$createdAt'
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          view_count_num: {
+            $convert: { input: '$view_count', to: 'double', onError: 0, onNull: 0 }
+          },
+          quality_score_num: {
+            $convert: { input: '$quality_score', to: 'double', onError: 0, onNull: 0 }
+          }
+        }
+      },
+      {
+        $addFields: {
+          age_hours: {
+            $max: [
+              0,
+              {
+                $divide: [
+                  { $subtract: [now, '$effective_date'] },
+                  1000 * 60 * 60
+                ]
+              }
+            ]
+          }
+        }
+      },
+      {
+        $addFields: {
+          recency_score: {
+            $divide: [1, { $add: [1, { $divide: ['$age_hours', 24] }] }]
+          },
+          popularity_score: {
+            $divide: [
+              { $ln: { $add: ['$view_count_num', 1] } },
+              8
+            ]
+          },
+          quality_score_norm: {
+            $divide: [{ $min: ['$quality_score_num', 100] }, 100]
+          }
+        }
+      },
+      {
+        $addFields: {
+          ranking_score: {
+            $add: [
+              { $multiply: ['$semantic_score', 0.68] },
+              { $multiply: ['$recency_score', 0.17] },
+              { $multiply: ['$popularity_score', 0.10] },
+              { $multiply: ['$quality_score_norm', 0.05] }
+            ]
+          }
+        }
+      },
+      { $sort: { ranking_score: -1, crawl_timestamp: -1 } },
+      { $skip: (page - 1) * limit },
+      { $limit: limit },
+      {
+        $project: {
+          // Field pipeline nội bộ (tính toán riêng cho ranking) — không liên quan tòa soạn
+          recency_score: 0,
+          popularity_score: 0,
+          quality_score_norm: 0,
+          view_count_num: 0,
+          quality_score_num: 0,
+          age_hours: 0,
+          effective_date: 0,
+          __v: 0,
+          // Field nghiệp vụ tòa soạn nội bộ (kể cả embedding) — trước đây route này chỉ tự loại
+          // trừ field pipeline-scratch, không kế thừa danh sách ẩn chung như GET /:id
+          ...Article.PUBLIC_FIELD_PROJECTION_EXCLUDE,
+        }
+      }
+    ];
+
+    const rawArticles = await Article.aggregate(pipeline);
+    const articles = rawArticles.map((article, index) => {
+      const { labels, reasonCodes } = buildSearchLabels(article);
+      const position = (page - 1) * limit + index;
+      const payload = {
+        ...article,
+        searchMeta: {
+          sessionId: searchSessionId,
+          position,
+          ranking: 'semantic_hybrid',
+          semanticScore: Number(article.semantic_score || 0),
+          rankingScore: Number(article.ranking_score || 0),
+          labels,
+          reasonCodes,
+        }
+      };
+      delete payload.semantic_score;
+      return payload;
+    });
+
+    if (req.userId && articles.length > 0) {
+      const impressionDocs = articles.map(article => ({
+        userId: req.userId,
+        articleId: article._id,
+        eventType: 'impression',
+        sessionId: searchSessionId,
+        position: article.searchMeta.position,
+        recommendationScore: article.searchMeta.rankingScore,
+        recommendationModel: 'atlas_vector_semantic_hybrid',
+        source: 'search',
+        context: {
+          query: q,
+          category: article.category,
+          articleSource: article.source,
+          reasonCodes: article.searchMeta.reasonCodes,
+        },
+      }));
+      RecommendationEvent.insertMany(impressionDocs, { ordered: false }).catch(error => {
+        console.warn('Search impression logging skipped:', error.message);
+      });
+    }
+
+    const responsePayload = {
+      articles,
+      searchTerm: q,
+      searchSessionId,
+      currentPage: page,
+      totalPages: articles.length < limit ? page : page + 1,
+      total: articles.length,
+      hasMore: articles.length === limit,
+      ranking: 'atlas_vector_semantic_recency_popularity_quality',
+      embeddingModel: encoded.model,
+      embeddingDimension: encoded.dimension,
+      semanticCacheHit: encoded.cacheHit === true,
+      semanticResultCacheHit: false,
+    };
+
+    if (!req.userId) {
+      _semanticResultCache.set(resultCacheKey, {
+        payload: responsePayload,
+        expiresAt: Date.now() + SEMANTIC_RESULT_CACHE_TTL,
+      });
+      pruneSemanticResultCache();
+    }
+
+    res.json(responsePayload);
+  } catch (error) {
+    console.error('Semantic search fallback:', error.message);
+    const result = await Article.findByFilters({
+      search: q,
+      category,
+      source,
+      page,
+      limit,
+      includePending: false,
+    });
+
+    res.json({
+      articles: result.articles,
+      searchTerm: q,
+      ...result.pagination,
+      ranking: 'semantic_unavailable_lexical_fallback',
+      semanticError: error.message,
     });
   }
 });
@@ -429,23 +1380,26 @@ router.get('/:id', async (req, res) => {
  *       500:
  *         description: Lỗi server
  */
-router.get('/search/:query', async (req, res) => {
+router.get('/search/:query', optionalAuth, async (req, res) => {
   try {
     const { query } = req.params;
-    const { page = 1, limit = 20, category, source } = req.query;
-    
+    const { page = 1, limit = 20, category, source, includePending } = req.query;
+    // includePending chỉ có hiệu lực với tài khoản staff — xem ghi chú ở GET /
+    const isStaff = !!(req.user && ['admin', 'moderator', 'chief_editor'].includes(req.user.role));
+
     if (!query || query.trim().length < 2) {
       return res.status(400).json({
         error: 'Từ khóa tìm kiếm phải có ít nhất 2 ký tự'
       });
     }
-    
+
     const result = await Article.findByFilters({
       search: query.trim(),
       category,
       source,
       page: parseInt(page),
-      limit: Math.min(50, parseInt(limit))
+      limit: Math.min(50, parseInt(limit)),
+      includePending: isStaff && includePending === 'true'
     });
     
     res.json({
@@ -458,62 +1412,6 @@ router.get('/search/:query', async (req, res) => {
     console.error('Error searching articles:', error);
     res.status(500).json({
       error: 'Lỗi khi tìm kiếm',
-      message: error.message
-    });
-  }
-});
-
-/**
- * @swagger
- * /api/articles:
- *   post:
- *     summary: Tạo bài viết mới
- *     tags: [Articles]
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             $ref: '#/components/schemas/Article'
- *     responses:
- *       201:
- *         description: Tạo bài viết thành công
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/Article'
- *       400:
- *         description: Dữ liệu không hợp lệ
- *       409:
- *         description: Bài viết đã tồn tại
- *       500:
- *         description: Lỗi server
- */
-router.post('/', async (req, res) => {
-  try {
-    const articleData = req.body;
-    
-    if (!articleData.url || !articleData.title || !articleData.source) {
-      return res.status(400).json({
-        error: 'Thiếu thông tin bắt buộc (url, title, source)'
-      });
-    }
-    
-    const article = new Article(articleData);
-    await article.save();
-    
-    res.status(201).json(article);
-    
-  } catch (error) {
-    if (error.code === 11000) {
-      return res.status(409).json({
-        error: 'Bài viết đã tồn tại'
-      });
-    }
-    
-    console.error('Error creating article:', error);
-    res.status(500).json({
-      error: 'Lỗi khi tạo bài viết',
       message: error.message
     });
   }
@@ -549,23 +1447,31 @@ router.post('/', async (req, res) => {
  *       400:
  *         description: Danh sách ID không hợp lệ
  */
-router.post('/batch', async (req, res) => {
+router.post('/batch', optionalAuth, async (req, res) => {
   try {
     const { ids } = req.body;
-    
+
     if (!Array.isArray(ids) || ids.length === 0) {
       return res.status(400).json({
         error: 'Danh sách ID không hợp lệ'
       });
     }
-    
+
     if (ids.length > 100) {
       return res.status(400).json({
         error: 'Không thể lấy quá 100 bài viết cùng lúc'
       });
     }
-    
-    const articles = await Article.find({ _id: { $in: ids } }).lean();
+
+    // includePending chỉ có hiệu lực với tài khoản staff — xem ghi chú ở GET /
+    const isStaff = !!(req.user && ['admin', 'moderator', 'chief_editor'].includes(req.user.role));
+    const includePending = isStaff && (req.query.includePending === 'true' || req.body.includePending === true);
+    const query = includePending
+      ? { _id: { $in: ids } }
+      : Article.publishableQuery({ _id: { $in: ids } });
+    // .select(...) ẩn field nội bộ tòa soạn — trước đây route này trả nguyên document, lộ hết
+    // moderation_reason/edit_history/submitted_by/... giống lỗ hổng đã vá ở GET /:id.
+    const articles = await Article.find(query).select(Article.PUBLIC_FIELD_EXCLUSION).lean();
     res.json(articles);
     
   } catch (error) {
@@ -577,103 +1483,23 @@ router.post('/batch', async (req, res) => {
   }
 });
 
-/**
- * @swagger
- * /api/articles/{id}:
- *   put:
- *     summary: Cập nhật bài viết
- *     tags: [Articles]
- *     parameters:
- *       - name: id
- *         in: path
- *         required: true
- *         schema:
- *           type: string
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             $ref: '#/components/schemas/Article'
- *     responses:
- *       200:
- *         description: Cập nhật thành công
- *       404:
- *         description: Không tìm thấy bài viết
- *       500:
- *         description: Lỗi server
- */
-router.put('/:id', async (req, res) => {
+// POST /api/articles/:id/view - Tăng view count (fire-and-forget từ client)
+router.post('/:id/view', async (req, res) => {
   try {
-    const updateData = req.body;
-    delete updateData._id;
-    delete updateData.crawl_timestamp;
-    delete updateData.url;
-    
-    const article = await Article.findByIdAndUpdate(
+    const result = await Article.findByIdAndUpdate(
       req.params.id,
-      { $set: updateData },
-      { new: true, runValidators: true }
+      { $inc: { view_count: 1 } },
+      { new: false }
     );
-    
-    if (!article) {
-      return res.status(404).json({
-        error: 'Không tìm thấy bài viết'
-      });
-    }
-    
-    res.json(article);
-    
-  } catch (error) {
-    console.error('Error updating article:', error);
-    res.status(500).json({
-      error: 'Lỗi khi cập nhật bài viết',
-      message: error.message
-    });
-  }
-});
 
-/**
- * @swagger
- * /api/articles/{id}:
- *   delete:
- *     summary: Xóa bài viết
- *     tags: [Articles]
- *     parameters:
- *       - name: id
- *         in: path
- *         required: true
- *         schema:
- *           type: string
- *     responses:
- *       200:
- *         description: Xóa thành công
- *       404:
- *         description: Không tìm thấy bài viết
- *       500:
- *         description: Lỗi server
- */
-router.delete('/:id', async (req, res) => {
-  try {
-    const article = await Article.findByIdAndDelete(req.params.id);
-    
-    if (!article) {
-      return res.status(404).json({
-        error: 'Không tìm thấy bài viết'
-      });
+    if (!result) {
+      return res.status(404).json({ error: 'Không tìm thấy bài viết' });
     }
-    
-    res.json({
-      message: 'Đã xóa bài viết thành công',
-      deletedId: req.params.id
-    });
-    
+
+    res.json({ success: true, view_count: (result.view_count || 0) + 1 });
   } catch (error) {
-    console.error('Error deleting article:', error);
-    res.status(500).json({
-      error: 'Lỗi khi xóa bài viết',
-      message: error.message
-    });
+    console.error('Error incrementing view count:', error);
+    res.status(500).json({ error: 'Lỗi khi cập nhật lượt xem' });
   }
 });
 

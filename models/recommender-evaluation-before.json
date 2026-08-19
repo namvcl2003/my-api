@@ -1,0 +1,46 @@
+{
+  "dataset": "data/two_tower_dataset_before.jsonl",
+  "model_path": null,
+  "results": [
+    {
+      "model": "rule_score_baseline",
+      "rows": 177,
+      "positive_rate": 0.1016949152542373,
+      "auc": 0.036338225017470305,
+      "average_precision": 0.09703726123217649,
+      "precision@5": 0.0,
+      "precision@10": 0.0,
+      "precision@20": 0.05,
+      "recall@5": 0.0,
+      "recall@10": 0.0,
+      "recall@20": 0.16666666666666666,
+      "ndcg@5": 0.0,
+      "ndcg@10": 0.0,
+      "ndcg@20": 0.06945458623537955,
+      "hitrate@5": 0.0,
+      "hitrate@10": 0.0,
+      "hitrate@20": 0.5,
+      "evaluated_users": 2
+    },
+    {
+      "model": "embedding_cosine_baseline",
+      "rows": 177,
+      "positive_rate": 0.1016949152542373,
+      "auc": 0.31271837875611463,
+      "average_precision": 0.07298426124107762,
+      "precision@5": 0.0,
+      "precision@10": 0.05,
+      "precision@20": 0.1,
+      "recall@5": 0.0,
+      "recall@10": 0.08333333333333333,
+      "recall@20": 0.3333333333333333,
+      "ndcg@5": 0.0,
+      "ndcg@10": 0.04554620161172903,
+      "ndcg@20": 0.16148516680049183,
+      "hitrate@5": 0.0,
+      "hitrate@10": 0.5,
+      "hitrate@20": 0.5,
+      "evaluated_users": 2
+    }
+  ]
+}

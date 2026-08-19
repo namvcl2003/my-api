@@ -3,7 +3,9 @@
 const express = require('express');
 const router = express.Router();
 const ReadingHistory = require('../models/ReadingHistory');
+const User = require('../models/User');
 const { authMiddleware } = require('../middleware/auth');
+const RecommendationEventService = require('../services/recommendationEventService');
 
 // All routes require authentication
 router.use(authMiddleware);
@@ -28,6 +30,10 @@ router.post('/', async (req, res) => {
       return res.status(400).json({ error: 'Article ID là bắt buộc' });
     }
 
+    const progressValue = Math.max(0, Math.min(100, Number(readingProgress) || 0));
+    const scrollValue = Number(scrollPosition) || 0;
+    const deltaSeconds = Math.max(0, Math.min(300, Number(timeSpent) || 0));
+
     // Try to find existing history
     let history = await ReadingHistory.findOne({
       userId: req.user._id,
@@ -36,9 +42,9 @@ router.post('/', async (req, res) => {
 
     if (history) {
       // Update existing record
-      history.readingProgress = Math.max(history.readingProgress, readingProgress);
-      history.scrollPosition = scrollPosition;
-      history.timeSpent += timeSpent;
+      history.readingProgress = Math.max(history.readingProgress, progressValue);
+      history.scrollPosition = scrollValue;
+      history.timeSpent += deltaSeconds;
       history.lastReadAt = new Date();
       history.readCount++;
       history.device = device;
@@ -49,7 +55,7 @@ router.post('/', async (req, res) => {
       }
 
       // Mark as completed if progress >= 90%
-      if (readingProgress >= 90 && !history.completedReading) {
+      if (progressValue >= 90 && !history.completedReading) {
         history.completedReading = true;
       }
 
@@ -60,15 +66,39 @@ router.post('/', async (req, res) => {
         userId: req.user._id,
         articleId,
         articleData,
-        readingProgress,
-        scrollPosition,
-        timeSpent,
+        readingProgress: progressValue,
+        scrollPosition: scrollValue,
+        timeSpent: deltaSeconds,
         device,
-        completedReading: readingProgress >= 90,
+        completedReading: progressValue >= 90,
       });
 
       await history.save();
+
+      // stats.articlesRead đếm số bài KHÁC NHAU đã đọc — chỉ tăng khi tạo record mới (giống hệt
+      // cách stats.bookmarksCount được $inc trong routes/bookmarks.js), không tăng khi cùng 1 bài
+      // được cập nhật tiến độ đọc nhiều lần.
+      await User.findByIdAndUpdate(req.user._id, {
+        $inc: { 'stats.articlesRead': 1 },
+      });
     }
+
+    RecommendationEventService.log({
+      userId: req.user._id,
+      articleId,
+      eventType: history.completedReading ? 'read' : 'click',
+      source: 'article_detail',
+      recommendationModel: 'behavior_log',
+      context: {
+        category: history.articleData?.category,
+        articleSource: history.articleData?.source
+      },
+      engagement: {
+        dwellTimeSeconds: history.timeSpent,
+        scrollDepth: history.readingProgress,
+        completedReading: history.completedReading
+      }
+    });
 
     res.status(200).json({
       message: 'Lịch sử đọc đã được cập nhật',
@@ -199,6 +229,21 @@ router.put('/:articleId/progress', async (req, res) => {
     }
 
     await history.updateProgress(progress, scrollPosition, timeSpent);
+
+    if (progress >= 90 || timeSpent >= 30) {
+      RecommendationEventService.log({
+        userId: req.user._id,
+        articleId,
+        eventType: progress >= 90 ? 'read' : 'click',
+        source: 'article_detail',
+        recommendationModel: 'behavior_log',
+        engagement: {
+          dwellTimeSeconds: history.timeSpent,
+          scrollDepth: history.readingProgress,
+          completedReading: history.completedReading
+        }
+      });
+    }
 
     res.json({
       message: 'Cập nhật tiến độ đọc thành công',

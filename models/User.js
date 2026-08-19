@@ -14,9 +14,20 @@ const userSchema = new mongoose.Schema({
   },
   password: {
     type: String,
-    required: [true, 'Mật khẩu là bắt buộc'],
     minlength: [6, 'Mật khẩu phải có ít nhất 6 ký tự'],
     select: false // Không trả về password khi query
+  },
+  // Firebase / Social login
+  firebaseUid: {
+    type: String,
+    unique: true,
+    sparse: true, // Cho phép null (user đăng ký bằng email/password thông thường)
+    index: true
+  },
+  provider: {
+    type: String,
+    enum: ['local', 'google', 'facebook'],
+    default: 'local'
   },
   name: {
     type: String,
@@ -25,6 +36,12 @@ const userSchema = new mongoose.Schema({
     maxlength: [100, 'Tên không được quá 100 ký tự']
   },
   avatar: {
+    type: String,
+    default: null
+  },
+  // Cloudinary public_id của avatar hiện tại — chỉ dùng nội bộ để xoá ảnh cũ khi thay avatar mới
+  // (routes/auth.js POST /avatar), không trả về cho client (xem toJSON bên dưới).
+  avatarPublicId: {
     type: String,
     default: null
   },
@@ -46,7 +63,7 @@ const userSchema = new mongoose.Schema({
     }],
     favoriteSources: [{
       type: String,
-      enum: ['dantri', 'vnexpress']
+      enum: ['dantri', 'vnexpress', 'vietnamnet', 'tuoitre', 'thanhnien']
     }],
     notifications: {
       pushEnabled: {
@@ -60,6 +77,15 @@ const userSchema = new mongoose.Schema({
       breakingNews: {
         type: Boolean,
         default: true
+      },
+      categories: {
+        type: Map,
+        of: Boolean,
+        default: {}
+      },
+      digestLastSentAt: {
+        type: Date,
+        default: null
       }
     },
     display: {
@@ -93,20 +119,53 @@ const userSchema = new mongoose.Schema({
       default: Date.now
     }
   },
+  // News Premium — tắt quảng cáo, tải offline không giới hạn, mở khoá giọng đọc chất lượng cao.
+  // Xác thực qua StoreKit cục bộ trên client (dự án chưa có tài khoản Apple Developer trả phí để
+  // dùng App Store Server API xác thực receipt phía server) — client tự xác minh transaction qua
+  // StoreKit 2 rồi đồng bộ trạng thái xuống đây. Khi có tài khoản thật, nên nâng cấp lên xác thực
+  // receipt phía server để không thể giả mạo.
+  isPremium: {
+    type: Boolean,
+    default: false
+  },
+  premiumExpiresAt: {
+    type: Date,
+    default: null
+  },
+  premiumProductId: {
+    type: String,
+    default: null
+  },
   // Account status
   isActive: {
     type: Boolean,
     default: true
+  },
+  locked: {
+    type: Boolean,
+    default: false
   },
   isVerified: {
     type: Boolean,
     default: false
   },
   role: {
+    // moderator: Biên tập viên (BTV) — duyệt/sửa bài thường
+    // chief_editor: Tổng thư ký / Thư ký tòa soạn (TKTS) — vận hành hàng ngày: duyệt bài đã
+    //   chuyển cấp, điều phối, giao việc (KHÔNG còn kiêm luôn nghĩa TBT — xem editor_in_chief)
+    // editor_in_chief: Tổng biên tập (TBT) — quyền cao nhất, độc quyền quyết định gỡ bài/đính
+    //   chính cuối cùng (đúng nguyên tắc trách nhiệm pháp lý trong đặc tả nghiệp vụ)
+    // admin: Quản trị hệ thống — toàn quyền, bao gồm cả quyền editor_in_chief/chief_editor
     type: String,
-    enum: ['user', 'admin', 'moderator'],
+    enum: ['user', 'admin', 'editor_in_chief', 'chief_editor', 'moderator'],
     default: 'user'
   },
+  // FCM tokens for push notifications (multiple devices)
+  fcmTokens: [{
+    token: { type: String, required: true },
+    platform: { type: String, enum: ['android', 'ios', 'web', 'unknown'], default: 'unknown' },
+    updatedAt: { type: Date, default: Date.now }
+  }],
   // Password reset
   passwordResetToken: String,
   passwordResetExpires: Date,
@@ -119,7 +178,6 @@ const userSchema = new mongoose.Schema({
 });
 
 // Indexes
-userSchema.index({ email: 1 });
 userSchema.index({ createdAt: -1 });
 userSchema.index({ 'stats.lastActiveAt': -1 });
 
@@ -195,6 +253,7 @@ userSchema.methods.toJSON = function() {
   delete user.passwordResetExpires;
   delete user.verificationToken;
   delete user.verificationExpires;
+  delete user.avatarPublicId;
   delete user.__v;
   return user;
 };

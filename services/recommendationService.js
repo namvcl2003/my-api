@@ -1,9 +1,8 @@
 // services/recommendationService.js - Article recommendation engine
 
-const mongoose = require('mongoose');
-const Article = mongoose.model('Article');
-const UserPreference = mongoose.model('UserPreference');
-const ReadingHistory = mongoose.model('ReadingHistory');
+const Article = require('../models/Article');
+const UserPreference = require('../models/UserPreference');
+const ReadingHistory = require('../models/ReadingHistory');
 
 class RecommendationService {
   /**
@@ -18,14 +17,16 @@ class RecommendationService {
 
     // Category match (40% weight)
     if (article.category) {
-      const categoryScore = preferences.categoryInterests.get(article.category) || 0;
+      const categoryScore =
+        preferences.categoryInterests.get(UserPreference.sanitizeMapKey(article.category)) || 0;
       score += categoryScore * 0.4;
       maxScore += 100 * 0.4;
     }
 
     // Source match (20% weight)
     if (article.source) {
-      const sourceScore = preferences.sourceInterests.get(article.source) || 0;
+      const sourceScore =
+        preferences.sourceInterests.get(UserPreference.sanitizeMapKey(article.source)) || 0;
       score += sourceScore * 0.2;
       maxScore += 100 * 0.2;
     }
@@ -35,7 +36,7 @@ class RecommendationService {
       let tagScoreSum = 0;
       let tagCount = 0;
       for (const tag of article.tags) {
-        const tagScore = preferences.tagInterests.get(tag) || 0;
+        const tagScore = preferences.tagInterests.get(UserPreference.sanitizeMapKey(tag)) || 0;
         tagScoreSum += tagScore;
         tagCount++;
       }
@@ -63,8 +64,14 @@ class RecommendationService {
    * @returns {number} - Score from 0-100
    */
   static calculateRecencyScore(publishedDate) {
+    if (!publishedDate) return 10;
+    const parsedDate = publishedDate instanceof Date
+      ? publishedDate
+      : new Date(String(publishedDate).replace(' ', 'T'));
+    if (Number.isNaN(parsedDate.getTime())) return 10;
+
     const now = new Date();
-    const ageInDays = (now - publishedDate) / (1000 * 60 * 60 * 24);
+    const ageInDays = (now - parsedDate) / (1000 * 60 * 60 * 24);
 
     if (ageInDays < 1) return 100;
     if (ageInDays < 3) return 80;
@@ -80,7 +87,7 @@ class RecommendationService {
    * @returns {number} - Score from 0-100
    */
   static calculatePopularityScore(article) {
-    const viewCount = article.viewCount || 0;
+    const viewCount = article.view_count || article.viewCount || 0;
     const reactionCount = (article.reactionCount || 0);
     const bookmarkCount = (article.bookmarkCount || 0);
 
@@ -91,6 +98,14 @@ class RecommendationService {
     if (popularityIndex === 0) return 0;
     const score = Math.min(100, Math.log10(popularityIndex + 1) * 20);
     return score;
+  }
+
+  static getArticleDate(article) {
+    return article.published_at || article.publish_date || article.crawl_timestamp;
+  }
+
+  static dateString(date) {
+    return date.toISOString().substring(0, 19).replace('T', ' ');
   }
 
   /**
@@ -131,7 +146,7 @@ class RecommendationService {
     const preferences = await UserPreference.updateFromHistory(userId);
 
     // Build article query
-    const query = {};
+    let query = {};
 
     // Exclude blocked categories/sources
     if (preferences.explicitPreferences.blockedCategories.length > 0) {
@@ -157,9 +172,12 @@ class RecommendationService {
       }
     }
 
+    query = Article.publishableQuery(query);
+
     // Get candidate articles (recent articles)
     const articles = await Article.find(query)
-      .sort({ publishedDate: -1 })
+      .select(Article.PUBLIC_FIELD_EXCLUSION)
+      .sort({ published_at: -1, crawl_timestamp: -1 })
       .limit(200) // Get more candidates for better selection
       .lean();
 
@@ -170,7 +188,7 @@ class RecommendationService {
     // Score each article
     const scoredArticles = articles.map(article => {
       const relevanceScore = this.calculateRelevanceScore(article, preferences);
-      const recencyScore = this.calculateRecencyScore(article.publishedDate);
+      const recencyScore = this.calculateRecencyScore(this.getArticleDate(article));
       const popularityScore = this.calculatePopularityScore(article);
 
       // Weighted final score
@@ -235,15 +253,23 @@ class RecommendationService {
   static async getTrending(options = {}) {
     const { limit = 10, category = null } = options;
 
-    const query = {};
+    let query = {};
     if (category) query.category = category;
 
     // Get recent articles with good engagement
     const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
-    query.publishedDate = { $gte: threeDaysAgo };
+    query.$or = [
+      { published_at: { $gte: threeDaysAgo } },
+      {
+        published_at: { $exists: false },
+        crawl_timestamp: { $gte: this.dateString(threeDaysAgo) }
+      }
+    ];
+    query = Article.publishableQuery(query);
 
     const articles = await Article.find(query)
-      .sort({ viewCount: -1 })
+      .select(Article.PUBLIC_FIELD_EXCLUSION)
+      .sort({ view_count: -1, published_at: -1, crawl_timestamp: -1 })
       .limit(limit)
       .lean();
 
@@ -263,7 +289,7 @@ class RecommendationService {
     const article = await Article.findById(articleId).lean();
     if (!article) return [];
 
-    const query = {
+    let query = {
       _id: { $ne: articleId },
       $or: [
         { category: article.category },
@@ -271,9 +297,11 @@ class RecommendationService {
         { tags: { $in: article.tags || [] } }
       ]
     };
+    query = Article.publishableQuery(query);
 
     const similarArticles = await Article.find(query)
-      .sort({ publishedDate: -1 })
+      .select(Article.PUBLIC_FIELD_EXCLUSION)
+      .sort({ published_at: -1, crawl_timestamp: -1 })
       .limit(limit * 2)
       .lean();
 

@@ -1,7 +1,15 @@
 // middleware/auth.js - Authentication middleware
 
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 const User = require('../models/User');
+
+function withTimeout(promise, ms, message) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(message)), ms)),
+  ]);
+}
 
 // Verify JWT token
 const authMiddleware = async (req, res, next) => {
@@ -21,8 +29,19 @@ const authMiddleware = async (req, res, next) => {
     // Verify token
     const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your-secret-key-change-in-production');
 
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({
+        error: 'Database chưa sẵn sàng',
+        code: 'DB_UNAVAILABLE'
+      });
+    }
+
     // Tìm user
-    const user = await User.findById(decoded.userId);
+    const user = await withTimeout(
+      User.findById(decoded.userId).maxTimeMS(5000),
+      6000,
+      'AUTH_DB_TIMEOUT'
+    );
 
     if (!user) {
       return res.status(401).json({
@@ -64,9 +83,9 @@ const authMiddleware = async (req, res, next) => {
     }
 
     console.error('Auth middleware error:', error);
-    return res.status(500).json({
-      error: 'Lỗi xác thực',
-      code: 'AUTH_ERROR'
+    return res.status(error.message === 'AUTH_DB_TIMEOUT' ? 503 : 500).json({
+      error: error.message === 'AUTH_DB_TIMEOUT' ? 'Database phản hồi quá chậm' : 'Lỗi xác thực',
+      code: error.message === 'AUTH_DB_TIMEOUT' ? 'DB_TIMEOUT' : 'AUTH_ERROR'
     });
   }
 };
@@ -79,7 +98,12 @@ const optionalAuth = async (req, res, next) => {
     if (authHeader && authHeader.startsWith('Bearer ')) {
       const token = authHeader.substring(7);
       const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your-secret-key-change-in-production');
-      const user = await User.findById(decoded.userId);
+      if (mongoose.connection.readyState !== 1) return next();
+      const user = await withTimeout(
+        User.findById(decoded.userId).maxTimeMS(5000),
+        6000,
+        'OPTIONAL_AUTH_DB_TIMEOUT'
+      );
 
       if (user && user.isActive) {
         req.user = user;

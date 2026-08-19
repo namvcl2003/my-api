@@ -6,6 +6,7 @@ const Bookmark = require('../models/Bookmark');
 const Article = require('../models/Article');
 const User = require('../models/User');
 const { authMiddleware } = require('../middleware/auth');
+const RecommendationEventService = require('../services/recommendationEventService');
 
 // All bookmark routes require authentication
 router.use(authMiddleware);
@@ -136,6 +137,18 @@ router.post('/', async (req, res) => {
     // Update user bookmark count
     await User.findByIdAndUpdate(req.userId, {
       $inc: { 'stats.bookmarksCount': 1 }
+    });
+
+    RecommendationEventService.log({
+      userId: req.userId,
+      articleId,
+      eventType: 'bookmark',
+      source: 'article_detail',
+      recommendationModel: 'behavior_log',
+      context: {
+        category: article.category,
+        articleSource: article.source
+      }
     });
 
     res.status(201).json({

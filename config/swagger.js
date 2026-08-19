@@ -60,7 +60,7 @@ const options = {
             },
             source: {
               type: 'string',
-              enum: ['dantri', 'vnexpress'],
+              enum: ['dantri', 'vnexpress', 'vietnamnet', 'tuoitre', 'thanhnien'],
               description: 'News source',
               example: 'dantri'
             },
@@ -246,7 +246,10 @@ const options = {
           required: false,
           schema: {
             type: 'string',
-            enum: ['dantri', 'vnexpress', 'Dân Trí', 'VnExpress']
+            enum: [
+              'dantri', 'vnexpress', 'vietnamnet', 'tuoitre', 'thanhnien',
+              'Dân Trí', 'VnExpress', 'Vietnamnet', 'Tuổi Trẻ', 'Thanh Niên'
+            ]
           }
         },
         searchParam: {
