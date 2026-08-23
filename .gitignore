@@ -1,2 +1,7 @@
 node_modules/
 .env
+
+models/
+data/*.jsonl
+data/kaggle/*.jsonl
+data/kaggle/*.zip
