@@ -13,6 +13,7 @@ const SystemAlertAck = require('../../models/SystemAlertAck');
 const crawlerScheduler = require('../../services/crawlerSchedulerService');
 const notificationDigestScheduler = require('../../services/notificationDigestSchedulerService');
 const { refreshSensitiveKeywordsCache } = require('../../utils/moderationRules');
+const { refreshSearchSettingsCache, VALID_MODELS: VALID_SEARCH_MODELS } = require('../../utils/searchSettings');
 const { staffAccess, systemAdminAccess } = require('../../middleware/roleGates');
 const { log } = require('../../utils/auditLog');
 const { clampNumber } = require('./_lib/format');
@@ -166,6 +167,7 @@ router.get('/settings', systemAdminAccess, async (req, res) => {
       contentFilters: s.contentFilters || { blacklistKeywords: [], sensitiveKeywords: [] },
       royalty: s.royalty || { ratePerArticle: 50000, ratePerThousandViews: 5000 },
       recommender: s.recommender,
+      search: s.search || { semanticEmbeddingModel: 'bkai' },
       notificationDigest: {
         ...(s.notificationDigest?.toObject?.() || s.notificationDigest || {}),
         scheduler: notificationDigestScheduler.getStatus(),
@@ -179,7 +181,7 @@ router.get('/settings', systemAdminAccess, async (req, res) => {
 // PUT /api/admin/settings
 router.put('/settings', systemAdminAccess, async (req, res) => {
   try {
-    const { thresholds, integrations, crawler, contentFilters, royalty, recommender, notificationDigest } = req.body;
+    const { thresholds, integrations, crawler, contentFilters, royalty, recommender, notificationDigest, search } = req.body;
     const update = {};
     if (thresholds) {
       for (const [k, v] of Object.entries(thresholds)) update[`thresholds.${k}`] = v;
@@ -242,6 +244,14 @@ router.put('/settings', systemAdminAccess, async (req, res) => {
       update['notificationDigest.minScore'] = clampNumber(notificationDigest.minScore, 45, 0, 100);
       update['notificationDigest.cooldownMinutes'] = clampNumber(notificationDigest.cooldownMinutes, 60, 15, 1440);
     }
+    if (search) {
+      if (search.semanticEmbeddingModel !== undefined) {
+        if (!VALID_SEARCH_MODELS.includes(search.semanticEmbeddingModel)) {
+          return res.status(400).json({ error: 'Model tìm kiếm ngữ nghĩa không hợp lệ' });
+        }
+        update['search.semanticEmbeddingModel'] = search.semanticEmbeddingModel;
+      }
+    }
     await applySettingsPatch(req, update, 'settings.update', { keys: Object.keys(update) });
     if (crawler || thresholds?.crawlIntervalMinutes !== undefined) {
       await crawlerScheduler.loadFromSettings({ startIfEnabled: true });
@@ -251,6 +261,9 @@ router.put('/settings', systemAdminAccess, async (req, res) => {
     }
     if (contentFilters?.sensitiveKeywords) {
       await refreshSensitiveKeywordsCache();
+    }
+    if (search?.semanticEmbeddingModel !== undefined) {
+      await refreshSearchSettingsCache();
     }
     res.json({ success: true });
   } catch (err) {

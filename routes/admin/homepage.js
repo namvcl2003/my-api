@@ -6,6 +6,7 @@ const router = express.Router();
 
 const Article = require('../../models/Article');
 const AdminNotification = require('../../models/AdminNotification');
+const { invalidateHomeCandidatePoolCache } = require('../articles');
 const { staffAccess, chiefEditorAccess } = require('../../middleware/roleGates');
 const { log } = require('../../utils/auditLog');
 const { escapeRegex } = require('./_lib/text');
@@ -101,6 +102,14 @@ router.patch('/articles/:id/homepage', chiefEditorAccess, async (req, res) => {
       .select('_id title source category publish_date crawl_timestamp view_count quality_score homepage_pinned homepage_pin_order homepage_boost homepage_hidden homepage_note')
       .lean();
     if (!article) return res.status(404).json({ error: 'Không tìm thấy bài viết' });
+
+    // Ghim/boost đã tự động luôn-mới ở routes/articles.js's getHomeCandidatePool() (không cần
+    // invalidate cache ở đây nữa) — chỉ còn "Ẩn khỏi trang chủ" là cần buộc nạp lại pool 3 phút
+    // ngay lập tức, vì 1 bài THƯỜNG (không ghim/không boost) vừa bị ẩn không nằm trong nhóm
+    // luôn-mới đó, có thể còn sót lại trong cache tới hết TTL nếu không invalidate.
+    if (update.homepage_hidden !== undefined) {
+      invalidateHomeCandidatePoolCache();
+    }
 
     await log(req, 'homepage.article.update', 'Article', req.params.id, update);
     res.json({ success: true, article });

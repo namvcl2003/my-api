@@ -676,7 +676,19 @@ function balanceArticlesBySource(candidates, size, maxConsecutive = 2) {
   return picked;
 }
 
-articleSchema.statics.buildHomepageFeed = async function(query, batchSize) {
+// Cắt thêm `content` khỏi danh sách trang chủ — màn chi tiết bài viết tự gọi API riêng
+// (GET /articles/:id qua ArticleProvider.getArticleById) để lấy đủ dữ liệu ngay khi mở, KHÔNG
+// dùng lại object đã có sẵn từ danh sách, nên gửi kèm content ở đây chỉ tốn băng thông/thời gian
+// dựng mà không phục vụ gì — content thường dài gấp hàng chục lần phần tóm tắt thực sự hiển thị.
+const HOMEPAGE_LIST_FIELD_PROJECTION_EXCLUDE = { ...PUBLIC_FIELD_PROJECTION_EXCLUDE, content: 0 };
+
+// Lấy tập ứng viên trang chủ đã chấm điểm + đủ dữ liệu hiển thị (không có content) — đây là phần
+// TỐN TÀI NGUYÊN NHẤT (aggregate pipeline, có thể thử tới 4 cửa sổ thời gian nối tiếp nếu cửa sổ
+// hẹp không đủ bài). Tách riêng khỏi bước chọn batch cuối (selectHomepageBatch) để nơi gọi (routes/
+// articles.js) cache ĐÚNG phần đắt này trong vài phút, còn bước chọn/xáo trộn/loại bài đã đọc (rẻ,
+// thuần JS, không đụng DB) luôn chạy MỚI mỗi request — vừa nhanh vừa đảm bảo mỗi lần tải lại không
+// lặp lại y hệt danh sách cũ, kể cả khi pool phía dưới đang được dùng lại từ cache.
+articleSchema.statics.getHomepageCandidatePool = async function(query, poolSize) {
   // Bắt đầu từ cửa sổ hẹp (3 ngày) — recencyScore đã suy giảm rất mạnh sau 72 giờ (nửa chu kỳ
   // trong công thức) nên bài ngoài 3 ngày hiếm khi lọt top dù có mặt trong tập ứng viên; hẹp cửa
   // sổ giúp giảm hẳn số bài phải tính điểm+sắp xếp (vài trăm thay vì hàng nghìn) mà không đổi kết
@@ -764,7 +776,7 @@ articleSchema.statics.buildHomepageFeed = async function(query, batchSize) {
         }
       },
       { $sort: { homepage_pinned: -1, homepage_pin_order: 1, ranking_score: -1, crawl_timestamp: -1 } },
-      { $limit: Math.max(batchSize * 5, 120) },
+      { $limit: Math.max(poolSize, 120) },
       // Bỏ hết field trung gian (ageHours/recencyScore/...) đã dùng xong nhiệm vụ tính điểm —
       // chỉ mang đúng phần cần dùng lại ở bước hydrate/sắp bài nguồn sang.
       {
@@ -792,7 +804,7 @@ articleSchema.statics.buildHomepageFeed = async function(query, batchSize) {
       // correction_history có thể khá nặng với bài đã sửa nhiều lần.
       const fullDocs = await this.find(
         { _id: { $in: scored.map((s) => s._id) } },
-        PUBLIC_FIELD_PROJECTION_EXCLUDE
+        HOMEPAGE_LIST_FIELD_PROJECTION_EXCLUDE
       ).lean();
       const fullById = new Map(fullDocs.map((d) => [String(d._id), d]));
       candidates = scored
@@ -814,7 +826,7 @@ articleSchema.statics.buildHomepageFeed = async function(query, batchSize) {
         .filter(Boolean);
     }
 
-    if (candidates.length >= Math.min(batchSize, 10)) break;
+    if (candidates.length >= Math.min(poolSize, 10)) break;
   }
 
   if (candidates.length === 0) {
@@ -832,6 +844,9 @@ articleSchema.statics.buildHomepageFeed = async function(query, batchSize) {
     };
     candidates = await this.aggregate([
       { $match: usedQuery },
+      // Nhánh hiếm gặp (0 bài kể cả cửa sổ 365 ngày) trước đây KHÔNG có $project nên trả nguyên
+      // văn document — vẫn phải loại content/field nội bộ như nhánh chính để nhất quán.
+      { $project: { ...HOMEPAGE_LIST_FIELD_PROJECTION_EXCLUDE, _id: 1 } },
       {
         $addFields: {
           id: '$_id',
@@ -843,29 +858,59 @@ articleSchema.statics.buildHomepageFeed = async function(query, batchSize) {
         }
       },
       { $sort: { homepage_pinned: -1, homepage_pin_order: 1, crawl_timestamp: -1 } },
-      { $limit: Math.max(batchSize * 5, 120) }
+      { $limit: Math.max(poolSize, 120) }
     ], { allowDiskUse: true });
   }
 
-  const pinned = candidates
+  return {
+    candidates,
+    total: await this.countDocuments(usedQuery)
+  };
+};
+
+// Chọn batch cuối cùng để hiển thị từ 1 candidate pool đã có sẵn (từ getHomepageCandidatePool,
+// có thể đến từ cache) — thuần JS, không đụng DB, nên luôn RẺ để chạy mới mỗi request. loại bỏ
+// excludeIds (bài đã đọc/đã hiện ở lần tải trước) NGAY TẠI ĐÂY thay vì lúc query DB, để pool phía
+// trên có thể dùng chung/cache được giữa nhiều user khác nhau mà vẫn đảm bảo mỗi người nhận đúng
+// danh sách đã loại trừ riêng của họ.
+articleSchema.statics.selectHomepageBatch = function(candidates, batchSize, excludeIds = []) {
+  const excludeSet = excludeIds.length > 0 ? new Set(excludeIds.map(String)) : null;
+  const pool = excludeSet
+    ? candidates.filter((article) => !excludeSet.has(String(article._id)))
+    : candidates;
+
+  const pinned = pool
     .filter(article => article.homepage_pinned)
     .sort((a, b) => (a.homepage_pin_order || 1000) - (b.homepage_pin_order || 1000));
   const pinnedIds = new Set(pinned.map(article => article._id));
-  const normalCandidates = candidates.filter(article => !pinnedIds.has(article._id));
+  const normalCandidates = pool.filter(article => !pinnedIds.has(article._id));
   const remainingSlots = Math.max(0, batchSize - pinned.length);
 
+  return [
+    ...pinned.slice(0, batchSize),
+    ...balanceArticlesBySource(normalCandidates, remainingSlots)
+  ].slice(0, batchSize).map(stripInternalFields);
+};
+
+// Giữ nguyên chữ ký/hành vi cũ cho các nơi gọi khác (routes/admin/homepage.js preview) — gộp lại
+// đúng 2 bước trên, không cache (route đó không cần, mỗi lần bấm xem trước dữ liệu mới nhất).
+articleSchema.statics.buildHomepageFeed = async function(query, batchSize) {
+  const { candidates, total } = await this.getHomepageCandidatePool(query, Math.max(batchSize * 5, 120));
   return {
-    articles: [
-      ...pinned.slice(0, batchSize),
-      ...balanceArticlesBySource(normalCandidates, remainingSlots)
-    ].slice(0, batchSize).map(stripInternalFields),
-    total: await this.countDocuments(usedQuery)
+    articles: this.selectHomepageBatch(candidates, batchSize),
+    total
   };
 };
 
 // Static methods
 articleSchema.statics.findByFilters = async function(filters = {}, options = {}) {
-  const { category, source, search, date, page = 1, limit = 20, randomize = false, includePending = false } = filters;
+  const { search, date, page = 1, limit = 20, randomize = false, includePending = false } = filters;
+  // category/source tới thẳng từ req.query — Express dùng qs parser, nên
+  // ?category[$ne]=null sẽ deserialize thành object { $ne: 'null' } thay vì chuỗi. Nếu không ép
+  // kiểu, object đó bị gán thẳng vào query Mongo bên dưới (query.category = category), thành toán
+  // tử Mongo tuỳ ý (NoSQL injection) — ép về string, giá trị không phải string coi như không lọc.
+  const category = typeof filters.category === 'string' ? filters.category : undefined;
+  const source = typeof filters.source === 'string' ? filters.source : undefined;
   const skip = (page - 1) * limit;
 
   let query = {};

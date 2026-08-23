@@ -1,0 +1,53 @@
+# .dockerignore cho backend my-api — kiểm soát build context gửi cho Docker daemon khi build image.
+# Không có file này thì `docker build .` sẽ đóng gói TOÀN BỘ thư mục hiện tại (kể cả .git 5.1GB,
+# node_modules, file backup thừa), vừa chậm build vừa dễ vô tình lộ dữ liệu nhạy cảm vào image.
+
+# ── Git & IDE — không bao giờ cần trong image ────────────────────────────────
+.git
+.gitignore
+.vscode
+.rmv
+.DS_Store
+**/.DS_Store
+
+# ── Thư mục rác do copy/giải nén nhầm (tái tạo path tuyệt đối từ máy khác), không thuộc source
+# code thật — xem Users/namnguyenhoai/... ở gốc repo. Vẫn đang bị git track (7 file), cân nhắc
+# `git rm -r Users/` dọn hẳn khỏi repo, không chỉ ẩn khỏi Docker build context.
+Users
+
+# ── Dependencies — cài lại trong image bằng npm ci, không copy từ máy dev ───
+node_modules
+
+# ── Bí mật — TUYỆT ĐỐI không được vào build context. Truyền vào lúc CHẠY container qua
+# --env-file/biến môi trường của platform deploy, không phải lúc BUILD image. ────────────────────
+.env
+.env.*
+!.env.example
+config/firebase-service-account.json
+*.pem
+*.p8
+*.key
+
+# ── Backup/log/tài liệu cục bộ — không cần trong image ───────────────────────
+news_backup_*.json
+logs
+*.log
+*.md
+
+# ── Dữ liệu train/evaluate ML (dùng offline qua script npm run ml:*, không phải lúc server chạy
+# API) — nặng (~400MB+), không cần bake vào image phục vụ API. ──────────────────────────────────
+data
+
+# ── Model ML (~6.7GB) — QUAN TRỌNG: bị loại khỏi build context ở đây có nghĩa là image sẽ KHÔNG
+# có sẵn model, worker Python (semantic search, gợi ý cá nhân hoá, phân loại category) sẽ lỗi lúc
+# chạy nếu không xử lý gì thêm. Đây là lựa chọn CÓ CHỦ ĐÍCH, không phải thiếu sót — nên mount model
+# vào container lúc chạy bằng volume/bind-mount (vd `docker run -v $(pwd)/models:/app/models ...`)
+# thay vì COPY cứng vào image, vì: (1) image nhẹ hơn nhiều, build/pull nhanh hơn; (2) đổi/cập nhật
+# model không cần build lại image; (3) cùng 1 image dùng chung được cho nhiều phiên bản model khi
+# thử nghiệm. Nếu muốn bake thẳng model vào image cho đơn giản (chấp nhận image nặng ~7GB), XOÁ
+# dòng "models" bên dưới trước khi build.
+models
+
+# ── Test/CI (nếu về sau thêm) ─────────────────────────────────────────────────
+coverage
+.nyc_output

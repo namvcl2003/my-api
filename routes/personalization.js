@@ -21,6 +21,9 @@ const logRecommendationEvents = async (events) => {
 };
 
 const RECOMMENDER_STRATEGIES = new Set(['latest', 'trending', 'rule_based', 'two_tower', 'hybrid']);
+// 3 chiến lược thật sự dùng tín hiệu RIÊNG của user (lịch sử đọc/embedding/sở thích) — khi user tự
+// tắt "Bật cá nhân hóa" ở Cài đặt, phải ép về 1 chiến lược không đụng tới hồ sơ cá nhân của họ.
+const PERSONALIZED_STRATEGIES = new Set(['rule_based', 'two_tower', 'hybrid']);
 
 function normalizeStrategy(value) {
   if (value === 'rule_based_hybrid') return 'hybrid';
@@ -488,7 +491,24 @@ router.get('/feed', authMiddleware, async (req, res) => {
     } = req.query;
 
     const recommenderConfig = await getRecommenderConfig(model);
-    const selectedStrategy = recommenderConfig.strategy;
+    let selectedStrategy = recommenderConfig.strategy;
+    let personalizationDisabled = false;
+
+    // Trước đây "Bật cá nhân hóa" ở Cài đặt chỉ lưu vào DB chứ không nơi nào đọc lại — công tắc
+    // tắt hoàn toàn không có tác dụng. Giờ nếu user tắt, ép chiến lược về 'latest' (không đụng
+    // lịch sử đọc/embedding riêng của họ) bất kể strategy toàn hệ thống đang cấu hình là gì.
+    // KHÔNG dùng 'trending' ở đây — getTrendingRecommendations() chỉ lấy bài trong 3 ngày gần
+    // nhất, nguồn dữ liệu có lúc rất thưa trong khoảng đó (crawl gián đoạn) khiến feed gần như
+    // trống; 'latest' chỉ sắp xếp theo thời gian đăng, không giới hạn cửa sổ nên luôn đủ bài.
+    if (PERSONALIZED_STRATEGIES.has(selectedStrategy)) {
+      const userPreference = await UserPreference.findOne({ userId: req.userId })
+        .select('settings.enablePersonalization')
+        .lean();
+      if (userPreference?.settings?.enablePersonalization === false) {
+        selectedStrategy = 'latest';
+        personalizationDisabled = true;
+      }
+    }
 
     const parsedPage = parseInt(page);
     const parsedLimit = parseInt(limit);
@@ -502,7 +522,10 @@ router.get('/feed', authMiddleware, async (req, res) => {
       excludeRead: excludeRead === 'true',
     });
 
-    // If the selected strategy cannot produce candidates, keep the feed usable.
+    // If the selected strategy cannot produce candidates, keep the feed usable. Nhánh này chỉ còn
+    // chạy khi personalization KHÔNG bị tắt (selectedStrategy đã ép về 'latest' ở trên nếu tắt,
+    // và 'latest' nằm trong danh sách loại trừ ngay dưới đây nên không lặp lại việc rơi về
+    // RecommendationService — vốn vẫn đọc hồ sơ cá nhân, không phù hợp khi user đã chọn tắt).
     if (recommendations.length === 0 && !['latest', 'rule_based'].includes(selectedStrategy)) {
       recommendations = await RecommendationService.getRecommendations(req.userId, {
         limit: candidateLimit,
@@ -515,6 +538,31 @@ router.get('/feed', authMiddleware, async (req, res) => {
       limit: candidateLimit,
       includeRead: excludeRead !== 'true',
     });
+
+    // Bài đã GHIM (homepage_pinned, quản lý ở admin_homepage_screen.dart) trước đây chỉ được
+    // Article.buildHomepageFeed() đọc — hàm đó CHỈ phục vụ khách chưa đăng nhập, nên user đã
+    // đăng nhập (đa số người dùng thật, luôn thấy feed cá nhân hoá này) không bao giờ thấy bài
+    // được ghim. Chèn thẳng vào đầu TRANG 1 (không lặp lại ở các trang sau, đây không phải nội
+    // dung "cuộn vô tận"), bỏ qua mọi phạt điểm (đọc/vừa xem/đa dạng) vì đây là lựa chọn biên tập
+    // chủ động — trùng với cách trang chủ biên tập đã đối xử với bài ghim.
+    if (pageNumber === 1) {
+      const pinnedArticles = await Article.find(Article.publishableQuery({ homepage_pinned: true }))
+        .select(Article.PUBLIC_FIELD_EXCLUSION)
+        .sort({ homepage_pin_order: 1 })
+        .limit(10)
+        .lean();
+
+      if (pinnedArticles.length > 0) {
+        const pinnedIds = new Set(pinnedArticles.map((article) => String(article._id)));
+        recommendations = [
+          ...pinnedArticles.map((article) => ({
+            article,
+            scores: { final: 1000, adjusted: 1000, model: 'editorial_pin' },
+          })),
+          ...recommendations.filter((r) => !pinnedIds.has(String(r.article._id))),
+        ];
+      }
+    }
 
     // Paginate
     const paginatedResults = recommendations.slice(skip, skip + limitNumber);
@@ -566,6 +614,7 @@ router.get('/feed', authMiddleware, async (req, res) => {
         requestedModel: recommenderConfig.requestedStrategy,
         allowClientOverride: recommenderConfig.allowClientOverride,
         scoringModel: articles[0]?.recommendationModel || selectedStrategy,
+        personalizationDisabled,
         reranker: 'news_reranker_v1'
       }
     });

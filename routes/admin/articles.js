@@ -482,10 +482,21 @@ router.put('/articles/:id', staffAccess, async (req, res) => {
       });
     }
 
+    // Cả 2 guard dưới đây chỉ nên chặn khi đây thực sự là 1 QUYẾT ĐỊNH duyệt/từ chối MỚI — tức
+    // moderation_status gửi lên phải KHÁC trạng thái hiện tại. Trình soạn bài (Flutter) luôn gửi
+    // kèm moderation_status hiện tại trong MỌI lần lưu (kể cả chỉ sửa nội dung/danh mục, không hề
+    // đổi quyết định duyệt) — nếu không có điều kiện "thực sự đổi" này, 1 bài đã approved/rejected
+    // từ trước sẽ khiến MỌI lần lưu tiếp theo bị 2 guard này chặn nhầm, kể cả lưu bình thường lẫn
+    // luồng "Gửi tới TBT duyệt luôn" (BTV được giao sửa theo yêu cầu — chính là ca bị chặn nhầm
+    // nghiêm trọng nhất, vì luồng đó CHỈ hoạt động khi đang có RevisionRequest active).
+    const decidingModeration =
+      ['approved', 'rejected'].includes(update.moderation_status) &&
+      update.moderation_status !== existing.moderation_status;
+
     // Bài nhạy cảm/đã chuyển cấp thì mọi quyết định duyệt/từ chối phải qua Thư ký tòa soạn/TBT —
     // áp lại đúng rule đã có ở /moderation/:id/approve và /reject, tránh né tránh qua route này.
     if (
-      ['approved', 'rejected'].includes(update.moderation_status) &&
+      decidingModeration &&
       requiresChiefApproval(existing) &&
       !isTopTierRole(req.user.role)
     ) {
@@ -498,7 +509,7 @@ router.put('/articles/:id', staffAccess, async (req, res) => {
     // này y hệt /moderation/:id/approve|reject, tránh né tránh guard bằng cách sửa moderation_status
     // trực tiếp từ trình soạn bài. Áp cho MỌI role kể cả admin/chief_editor — đây không phải rào
     // phân quyền mà là ràng buộc nghiệp vụ (đừng quyết định trong lúc người khác đang sửa dở).
-    if (['approved', 'rejected'].includes(update.moderation_status)) {
+    if (decidingModeration) {
       const activeRevision = await RevisionRequest.exists({
         article_id: String(req.params.id),
         status: { $in: ['open', 'submitted'] },

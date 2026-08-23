@@ -1,5 +1,6 @@
 const Article = require('../models/Article');
 const ReadingHistory = require('../models/ReadingHistory');
+const RecommendationEvent = require('../models/RecommendationEvent');
 
 class NewsReRanker {
   static hoursSince(dateValue) {
@@ -17,11 +18,37 @@ class NewsReRanker {
   }
 
   static async buildReadContext(userId, maxHistory = 300) {
-    const readHistory = await ReadingHistory.find({ userId })
-      .sort({ lastReadAt: -1 })
-      .limit(maxHistory)
-      .select('articleId lastReadAt timeSpent completedReading readingProgress')
-      .lean();
+    // Bài đã ĐỌC (readSuppression bên dưới) không đủ để trang chủ có cảm giác "mới" mỗi lần tải
+    // lại — 1 bài mới hiện ra ở đầu feed nhưng CHƯA ai bấm vào vẫn cứ đứng nguyên vị trí đó mãi
+    // vì thuật toán chấm điểm hoàn toàn xác định (deterministic), không có gì thay đổi giữa 2
+    // lượt gọi liên tiếp nếu lịch sử đọc chưa đổi. Lấy thêm sự kiện 'impression' (đã HIỂN THỊ,
+    // chưa chắc đã đọc) ghi nhận sẵn ở routes/personalization.js mỗi lần trả feed, để phạt NHẸ
+    // và chỉ trong thời gian NGẮN (xem impressionSuppression) — đủ để tải lại thấy thứ tự khác,
+    // nhưng không giấu biệt bài đó như readSuppression làm với bài đã đọc thật.
+    const [readHistory, recentImpressions] = await Promise.all([
+      ReadingHistory.find({ userId })
+        .sort({ lastReadAt: -1 })
+        .limit(maxHistory)
+        .select('articleId lastReadAt timeSpent completedReading readingProgress')
+        .lean(),
+      RecommendationEvent.find({
+        userId,
+        eventType: 'impression',
+        occurredAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+      })
+        .sort({ occurredAt: -1 })
+        .limit(500)
+        .select('articleId occurredAt')
+        .lean(),
+    ]);
+
+    const impressionMeta = new Map();
+    for (const event of recentImpressions) {
+      const id = String(event.articleId);
+      // Đã sort occurredAt giảm dần — lần gặp đầu tiên của 1 articleId chính là lần hiển thị
+      // GẦN NHẤT, giữ đúng lần đó (bỏ qua các lần hiển thị cũ hơn của cùng bài).
+      if (!impressionMeta.has(id)) impressionMeta.set(id, event.occurredAt);
+    }
 
     const readIds = readHistory.map(item => String(item.articleId));
     const readMeta = new Map(readHistory.map(item => [String(item.articleId), item]));
@@ -31,6 +58,7 @@ class NewsReRanker {
         readMeta,
         eventIds: new Set(),
         duplicateKeys: new Set(),
+        impressionMeta,
       };
     }
 
@@ -53,7 +81,24 @@ class NewsReRanker {
       readMeta,
       eventIds,
       duplicateKeys,
+      impressionMeta,
     };
+  }
+
+  // Phạt NHẸ + NGẮN HẠN cho bài vừa mới HIỂN THỊ (chưa chắc đã đọc) — khác hẳn readSuppression
+  // (phạt nặng + kéo dài ngày cho bài đã đọc thật). Chỉ cần đủ để lượt tải lại kế tiếp trong cùng
+  // phiên xem thấy thứ tự khác đi; sau 24h coi như hết hạn, bài có thể trở lại vị trí cũ bình
+  // thường (không giấu vĩnh viễn chỉ vì từng lướt qua).
+  static impressionSuppression(article, readContext) {
+    const id = String(article._id || article.id || '');
+    const lastImpressionAt = readContext.impressionMeta.get(id);
+    if (!lastImpressionAt) return 1;
+
+    const hours = this.hoursSince(lastImpressionAt);
+    if (hours <= 1) return 0.25;
+    if (hours <= 6) return 0.55;
+    if (hours <= 24) return 0.8;
+    return 1;
   }
 
   static readSuppression(article, readContext) {
@@ -79,6 +124,19 @@ class NewsReRanker {
     }
 
     return 1;
+  }
+
+  // homepage_boost (0-100, admin chỉnh ở admin_homepage_screen.dart) trước đây CHỈ được
+  // Article.getHomepageCandidatePool() đọc — hàm đó chỉ phục vụ khách CHƯA đăng nhập
+  // (routes/articles.js's isHomepage branch) và màn xem trước của admin, KHÔNG đụng tới luồng
+  // /personalization/feed mà mọi user đã đăng nhập đang dùng làm trang chủ chính. Nên "boost"
+  // hoàn toàn vô tác dụng với đa số người dùng thật. Áp cùng mức trọng số 20% mà bên kia đã dùng
+  // (editorialBoostScore = homepage_boost/100, nhân hệ số 0.20 vào ranking_score) — ở đây quy về
+  // 1 hệ số nhân nhẹ lên điểm đã có (không thay hẳn công thức) để không lấn át cá nhân hoá.
+  static editorialBoost(article) {
+    const boost = Number(article.homepage_boost || 0);
+    if (!boost) return 1;
+    return 1 + Math.min(1, boost / 100) * 0.3;
   }
 
   static diversityPenalty(article, selected, counters) {
@@ -136,12 +194,17 @@ class NewsReRanker {
 
       const fatiguePenalty = this.eventFatigue(article, readContext);
       const diversityPenalty = this.diversityPenalty(article, selected, counters);
-      const newsAdjusted = this.baseScore(item) * readPenalty * fatiguePenalty * diversityPenalty;
+      const impressionPenalty = this.impressionSuppression(article, readContext);
+      const editorialBoost = this.editorialBoost(article);
+      const newsAdjusted =
+        this.baseScore(item) * readPenalty * fatiguePenalty * diversityPenalty * impressionPenalty * editorialBoost;
 
       selected.push({
         ...item,
         scores: {
           ...item.scores,
+          editorialBoost,
+          impressionSuppression: impressionPenalty,
           readSuppression: readPenalty,
           eventFatigue: fatiguePenalty,
           newsDiversity: diversityPenalty,
@@ -151,8 +214,12 @@ class NewsReRanker {
         },
       });
       this.incrementCounters(article, counters);
-
-      if (selected.length >= limit) break;
+      // CỐ Ý không break sớm khi đủ `limit` — nếu dừng ngay đây, các bài bị phạt điểm nặng
+      // (readSuppression/impressionSuppression/eventFatigue) chỉ bị xáo lại VỊ TRÍ trong đúng
+      // nhóm top-`limit` ban đầu (theo điểm gốc chưa phạt), không bao giờ nhường chỗ cho ứng
+      // viên xếp hạng thấp hơn nhưng chưa bị phạt gì — đây chính là lý do trang chủ "khoá cứng"
+      // hiển thị y hệt dù tải lại nhiều lần. Duyệt hết toàn bộ candidate pool truyền vào rồi mới
+      // sort lại + cắt limit ở dưới, để bài bị phạt thực sự có thể bị thay thế.
     }
 
     return selected.sort((a, b) => this.baseScore(b) - this.baseScore(a)).slice(0, limit);

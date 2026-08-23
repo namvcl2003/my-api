@@ -764,14 +764,15 @@ class NlpWorker:
         return [kw for kw in self.sensitive_keywords if kw.lower() in text][:6]
 
     def summarize(self, article: Dict) -> Tuple[str, str]:
+        """ViT5 là phương án chính khi model khả dụng (đầu vào đã được lọc trước về các câu điểm
+        cao nhất trên toàn bài — build_filtered_summary_prompt() — không còn nhồi content thô bị
+        cắt cụt). Extractive key-points chỉ còn là lưới an toàn khi ViT5 lỗi hoặc chưa cấu hình
+        model — trước đây extractive được thử trước và gần như luôn thành công nên nhánh ViT5
+        trong thực tế chưa từng chạy dù model đã nạp sẵn; nay đảo thứ tự để ViT5 thực sự sinh nội
+        dung thay vì chỉ trích nguyên câu có sẵn trong bài."""
         content = clean_text(article.get("raw_content") or article.get("content") or "")
         if not content:
             return "", "failed_no_content"
-
-        if self.summary_style in {"bullets", "extractive_bullets"}:
-            summary = extractive_bullet_summary(article, max_items=4, max_chars=720)
-            if summary:
-                return summary, "extractive_key_points:v2"
 
         if self.model is not None and self.tokenizer is not None:
             try:
@@ -808,6 +809,13 @@ class NlpWorker:
                     return text, self.vit5_model_name
             except Exception as exc:
                 print(f"[NLP] ViT5 error: {exc} — using fallback")
+
+        # Chỉ tới đây khi ViT5 không có model hoặc vừa lỗi ở trên — dùng extractive làm dự phòng
+        # thông minh, vẫn tốt hơn nhiều so với việc lấy đại N câu đầu bài không phân biệt.
+        if self.summary_style in {"bullets", "extractive_bullets"}:
+            summary = extractive_bullet_summary(article, max_items=4, max_chars=720)
+            if summary:
+                return summary, "extractive_key_points:v2_fallback"
 
         if self.summary_style == "bullets":
             return (

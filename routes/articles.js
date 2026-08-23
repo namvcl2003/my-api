@@ -275,18 +275,78 @@ const ArticleComment = require('../models/ArticleComment');
 const { authMiddleware, optionalAuth } = require('../middleware/auth');
 const NewsReRanker = require('../services/newsReRanker');
 const SemanticEncoder = require('../services/semanticEncoderService');
+const { getSemanticEmbeddingModel } = require('../utils/searchSettings');
 const ReadingHistory = require('../models/ReadingHistory');
 
 const VALID_SOURCES = ['dantri', 'vnexpress', 'vietnamnet', 'tuoitre', 'thanhnien'];
 
-// Simple in-memory cache for homepage feed (heavy aggregate pipeline)
-// TTL nâng tạm thời từ 3 phút lên 20 phút — ưu tiên ổn định cho demo, aggregate pipeline vẫn còn
-// chậm (>10s) khi có nhiều request đồng thời tranh pool kết nối Mongo (đang điều tra riêng, xem
-// [[services/twoTowerRecommendationService.js]]). TTL dài hơn giúp 1 lần tải "nguội" phục vụ được
-// suốt buổi demo thay vì mỗi 3 phút lại phải chịu rủi ro tải chậm lại. Hạ lại về giá trị cũ sau
-// khi xử lý xong gốc rễ hiệu năng.
-const _homeCache = { data: null, ts: 0 };
-const HOME_CACHE_TTL = 20 * 60 * 1000; // 20 phút (tạm — xem comment trên)
+// Cache CANDIDATE POOL cho trang chủ (KHÔNG cache response cuối cùng) — chỉ phần đắt (multi-window
+// recency search + hydrate đầy đủ document) được dùng lại; bước chọn bài hiển thị cuối cùng (ghim
+// lên đầu, cân bằng nguồn, loại bài đã xem/đã đọc) LUÔN chạy mới hoàn toàn ở mỗi request qua
+// Article.selectHomepageBatch(). Nhờ vậy: (1) reload nhiều lần không còn trả về y hệt 1 danh sách
+// cũ trong nhiều phút liền, (2) bài đã đọc được loại trừ đúng theo từng người dùng dù pool cache
+// còn hiệu lực. publishableQuery() không phụ thuộc user nên pool này dùng chung an toàn cho cả
+// khách vãng lai lẫn tài khoản đã đăng nhập — không cần tách cache theo user nữa.
+const _homeCandidatePoolCache = { candidates: null, total: 0, ts: 0 };
+const HOME_CANDIDATE_POOL_TTL = 3 * 60 * 1000; // 3 phút — đủ ngắn để bài mới sớm lên trang chủ, đủ dài để tránh chạy lại aggregate nặng mỗi request
+const HOME_CANDIDATE_POOL_SIZE = 300; // rộng hơn nhiều so với 1 lần tải (batchSize=50) vì pool được dùng lại cho nhiều request/nhiều user trong cùng cửa sổ cache
+
+async function refreshHomeCandidatePoolCache() {
+  const { candidates, total } = await Article.getHomepageCandidatePool(
+    Article.publishableQuery({}),
+    HOME_CANDIDATE_POOL_SIZE
+  );
+  _homeCandidatePoolCache.candidates = candidates;
+  _homeCandidatePoolCache.total = total;
+  _homeCandidatePoolCache.ts = Date.now();
+  return _homeCandidatePoolCache;
+}
+
+// So sánh ĐÚNG tiêu chí $sort gốc trong Article.getHomepageCandidatePool() — cần sort lại thủ công
+// sau khi ghép 2 nguồn (mục dưới) vì selectHomepageBatch()/balanceArticlesBySource() giả định mảng
+// truyền vào đã sắp xếp sẵn theo ranking_score giảm dần.
+function compareHomepageCandidates(a, b) {
+  const pinnedDiff = Number(Boolean(b.homepage_pinned)) - Number(Boolean(a.homepage_pinned));
+  if (pinnedDiff !== 0) return pinnedDiff;
+  if (a.homepage_pinned) return (a.homepage_pin_order || 1000) - (b.homepage_pin_order || 1000);
+  return (b.ranking_score || 0) - (a.ranking_score || 0);
+}
+
+async function getHomeCandidatePool() {
+  const now = Date.now();
+  const isFresh = _homeCandidatePoolCache.candidates
+    && (now - _homeCandidatePoolCache.ts) < HOME_CANDIDATE_POOL_TTL;
+
+  // Nhóm ghim/boost LUÔN truy vấn mới hoàn toàn (không qua cache) — đây là tín hiệu biên tập chủ
+  // động (TBT vừa bấm ghim/kéo boost, cần thấy hiệu lực ngay), và số bài loại này luôn rất ít (vài
+  // chục cùng lắm, có index riêng cho homepage_pinned/homepage_boost) nên chi phí thêm không đáng
+  // kể. Phần còn lại (đa số bài, xếp theo độ mới/phổ biến/chất lượng — không đổi đột ngột) vẫn dùng
+  // cache TTL 3 phút như cũ để đỡ tải DB.
+  const [{ candidates: pinnedOrBoosted }, cachedPool] = await Promise.all([
+    Article.getHomepageCandidatePool(
+      Article.publishableQuery({ $or: [{ homepage_pinned: true }, { homepage_boost: { $gt: 0 } }] }),
+      HOME_CANDIDATE_POOL_SIZE
+    ),
+    isFresh ? Promise.resolve(_homeCandidatePoolCache) : refreshHomeCandidatePoolCache(),
+  ]);
+
+  const freshIds = new Set(pinnedOrBoosted.map((article) => String(article._id)));
+  const merged = [
+    ...pinnedOrBoosted,
+    ...cachedPool.candidates.filter((article) => !freshIds.has(String(article._id))),
+  ].sort(compareHomepageCandidates);
+
+  return { candidates: merged, total: cachedPool.total };
+}
+
+// Ghim/boost giờ đã luôn tự làm mới ở getHomeCandidatePool() nên KHÔNG cần gọi hàm này cho 2 việc
+// đó nữa. Chỉ còn dùng cho "Ẩn khỏi trang chủ" (routes/admin/homepage.js) — 1 bài THƯỜNG (không
+// ghim/không boost) vừa bị ẩn thì không nằm trong nhóm luôn-mới ở trên, vẫn có thể còn sót trong
+// phần cache 3 phút nếu không buộc nạp lại ngay.
+function invalidateHomeCandidatePoolCache() {
+  _homeCandidatePoolCache.candidates = null;
+  _homeCandidatePoolCache.ts = 0;
+}
 const _semanticResultCache = new Map();
 const SEMANTIC_RESULT_CACHE_TTL = Number(process.env.SEMANTIC_RESULT_CACHE_TTL_MS || 2 * 60 * 1000);
 const SEMANTIC_RESULT_CACHE_MAX = Number(process.env.SEMANTIC_RESULT_CACHE_SIZE || 120);
@@ -502,28 +562,54 @@ router.get('/', optionalAuth, async (req, res) => {
       }
       excludeArticleIds = [...new Set([...guestExcludeIds, ...userExcludeIds])];
     }
-    const hasGuestExclude = !req.userId && excludeArticleIds.length > 0;
 
-    // Cache cho homepage feed vì aggregate pipeline rất nặng — chỉ dùng khi khách vãng lai
-    // chưa có bài nào cần loại trừ (nếu có, cache dùng chung 1 slot cho mọi khách sẽ trả nhầm
-    // kết quả đã lọc theo khách khác, hoặc bỏ sót exclude mới).
-    if (!req.userId && isHomepage && parseInt(page) === 1 && !hasGuestExclude) {
-      const now = Date.now();
-      if (_homeCache.data && (now - _homeCache.ts) < HOME_CACHE_TTL) {
-        return res.json(_homeCache.data);
+    let result;
+    if (isHomepage && parseInt(page) === 1) {
+      const batchSize = 50;
+      const parsedLimit = Math.min(100, parseInt(limit));
+      const pool = await getHomeCandidatePool();
+      let articles = Article.selectHomepageBatch(pool.candidates, batchSize, excludeArticleIds);
+
+      // Người đọc đã xem gần hết pool cache (đọc nhiều/thường xuyên) → pool dùng chung không đủ
+      // bài mới để lấp batch. Truy vấn bổ sung loại trừ ngay ở DB (không qua cache) để đảm bảo
+      // bài đã đọc luôn được loại triệt để, không chỉ "tới đâu hay tới đó" trong phạm vi pool.
+      if (articles.length < batchSize && excludeArticleIds.length > 0) {
+        const topUpQuery = Article.publishableQuery({ _id: { $nin: excludeArticleIds } });
+        const { candidates: topUpCandidates } = await Article.getHomepageCandidatePool(
+          topUpQuery,
+          batchSize * 3
+        );
+        const existingIds = new Set(articles.map((a) => String(a._id || a.id)));
+        const extra = Article
+          .selectHomepageBatch(topUpCandidates, batchSize - articles.length, excludeArticleIds)
+          .filter((a) => !existingIds.has(String(a._id || a.id)));
+        articles = [...articles, ...extra].slice(0, batchSize);
       }
-    }
 
-    const result = await Article.findByFilters({
-      category,
-      source,
-      search,
-      date,
-      page: parseInt(page),
-      limit: Math.min(100, parseInt(limit)),
-      randomize: shouldRandomize,
-      includePending: effectiveIncludePending
-    }, { excludeArticleIds });
+      result = {
+        articles,
+        pagination: {
+          currentPage: 1,
+          totalPages: Math.ceil(batchSize / parsedLimit),
+          total: Math.min(pool.total, batchSize),
+          hasMore: false,
+          isBatch: true,
+          batchSize,
+          ranking: 'recency_popularity_quality_source_balanced'
+        }
+      };
+    } else {
+      result = await Article.findByFilters({
+        category,
+        source,
+        search,
+        date,
+        page: parseInt(page),
+        limit: Math.min(100, parseInt(limit)),
+        randomize: shouldRandomize,
+        includePending: effectiveIncludePending
+      }, { excludeArticleIds });
+    }
 
     let articles = result.articles;
     if (req.userId && articles.length > 0) {
@@ -543,11 +629,6 @@ router.get('/', optionalAuth, async (req, res) => {
     }
 
     const payload = { articles, ...result.pagination };
-
-    if (!req.userId && isHomepage && parseInt(page) === 1 && !hasGuestExclude) {
-      _homeCache.data = payload;
-      _homeCache.ts = Date.now();
-    }
 
     res.json(payload);
 
@@ -1084,7 +1165,8 @@ router.get('/search/semantic/status', async (req, res) => {
   res.json({
     index: ATLAS_VECTOR_SEARCH_INDEX,
     vectorSearchTargets: VECTOR_SEARCH_TARGETS,
-    defaultModel: DEFAULT_VECTOR_SEARCH_MODEL,
+    fallbackDefaultModel: DEFAULT_VECTOR_SEARCH_MODEL,
+    activeDefaultModel: getSemanticEmbeddingModel(),
     encoder: SemanticEncoder.stats(),
     resultCache: {
       size: _semanticResultCache.size,
@@ -1101,10 +1183,11 @@ router.get('/search/semantic', optionalAuth, async (req, res) => {
   const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
   const category = normalizeSearchText(req.query.category || '');
   const source = normalizeSearchText(req.query.source || '');
-  // Chọn model embedding — mặc định 'bkai' (đang chạy thật cho toàn bộ người dùng). 'aiteamvn'
-  // chỉ dùng để so sánh (báo cáo/đánh giá nội bộ), không đổi mặc định của app để không ảnh hưởng
-  // trải nghiệm thật trong lúc model mới còn đang trong giai đoạn đánh giá.
-  const modelKey = VECTOR_SEARCH_TARGETS[req.query.model] ? req.query.model : DEFAULT_VECTOR_SEARCH_MODEL;
+  // Chọn model embedding — ?model= tường minh (dùng cho công cụ so sánh nội bộ, không đổi mặc
+  // định của app) được ưu tiên trước; nếu không có thì dùng đúng model admin đã chọn ở Cài đặt >
+  // Gợi ý (SystemSettings.search.semanticEmbeddingModel, cache ở utils/searchSettings.js) — đây là
+  // model thật sự áp dụng cho mọi người dùng ứng dụng.
+  const modelKey = VECTOR_SEARCH_TARGETS[req.query.model] ? req.query.model : getSemanticEmbeddingModel();
   const vectorTarget = VECTOR_SEARCH_TARGETS[modelKey];
 
   if (q.length < 2) {
@@ -1503,4 +1586,5 @@ router.post('/:id/view', async (req, res) => {
   }
 });
 
+router.invalidateHomeCandidatePoolCache = invalidateHomeCandidatePoolCache;
 module.exports = router;

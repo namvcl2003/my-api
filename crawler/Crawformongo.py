@@ -305,6 +305,18 @@ class DuplicateDetector:
                 'score': 1.0
             }
 
+        # 2.5 Check same-source republish với tiêu đề giống hệt, KHÔNG bị giới hạn bởi cửa sổ 72h
+        # của bước 3 bên dưới (vd. đăng lại đáp án đề thi vài ngày sau dưới URL khác).
+        same_title_duplicate = self._check_same_source_title_duplicate(article)
+        if same_title_duplicate:
+            return {
+                'is_duplicate': True,
+                'reason': f"Same source republish: title exact match, content={same_title_duplicate['score']:.2%}",
+                'similar_article': same_title_duplicate['candidate'],
+                'method': 'same_source_exact_title',
+                'score': same_title_duplicate['score']
+            }
+
         # 3. Check near-duplicate by SimHash and title/content similarity
         from difflib import SequenceMatcher
 
@@ -381,7 +393,36 @@ class DuplicateDetector:
     def _check_url_duplicate(self, url: str) -> bool:
         existing = self.collection.find_one({'url': url})
         return existing is not None
-    
+
+    def _check_same_source_title_duplicate(self, article) -> Optional[Dict]:
+        """
+        Bắt trường hợp CÙNG 1 nguồn đăng lại gần như nguyên văn bài cũ dưới URL khác, sau khi đã
+        ra ngoài cửa sổ 72h của _candidate_query (vd. đăng lại đề thi/đáp án vài ngày sau, tiêu đề
+        giữ nguyên). KHÔNG giới hạn thời gian ở đây vì đây là so trùng trong CÙNG 1 nguồn theo
+        tiêu đề giống hệt — khác hẳn việc dò "cùng sự kiện" giữa các nguồn khác nhau (cố ý giới
+        hạn 72h, xem event_clustering.py) nên không ảnh hưởng logic cụm sự kiện hiện có.
+        """
+        if not article.title:
+            return None
+
+        from difflib import SequenceMatcher
+
+        candidates = self.collection.find({
+            'source': article.source,
+            'title': article.title,
+            'url': {'$ne': article.url},
+        }).sort('crawl_timestamp', -1).limit(5)
+
+        for candidate in candidates:
+            content_sim = SequenceMatcher(
+                None,
+                (article.content or '')[:1000].lower(),
+                (candidate.get('content') or '')[:1000].lower()
+            ).ratio()
+            if content_sim >= 0.65:
+                return {'candidate': candidate, 'score': content_sim}
+        return None
+
     def _calculate_content_hash(self, content: str) -> str:
         if not content:
             return ""
@@ -2397,9 +2438,14 @@ class VietnamnetScraper(NewsScraper):
             keywords = self.get_meta_content(soup, ['keywords', 'news_keywords', 'article:tag'])
             if keywords:
                 tags.extend([self.clean_text(tag) for tag in keywords.split(',') if self.clean_text(tag)])
-            for tag_elem in soup.select('.tag a, .tags a, [class*="tag"] a'):
+            # CHỈ lấy từ khối "Xem thêm về:" thật của bài (class 'tag-cotnent' — đúng chính tả lỗi
+            # trên vietnamnet.vn). KHÔNG dùng selector rộng '[class*="tag"] a' — nó vô tình khớp cả
+            # '.header__hashtag-item a' (widget "hashtag xu hướng" lặp lại y hệt ở MỌI trang, hoàn
+            # toàn không liên quan bài viết, vd. "# Điểm chuẩn ĐH-CĐ", "# ASEAN CUP 2026"), khiến
+            # bài nào cũng bị dính thêm 2 tag rác không đổi.
+            for tag_elem in soup.select('.tag-cotnent a, .tag-content a'):
                 tag_text = self.clean_text(tag_elem.get_text())
-                if 2 < len(tag_text) < 50:
+                if 2 < len(tag_text) < 50 and not tag_text.startswith('#'):
                     tags.append(tag_text)
             article.tags = list(dict.fromkeys(tags))[:10]
 
@@ -2649,7 +2695,9 @@ class RssHtmlNewsScraper(NewsScraper):
                 tags.extend([self.clean_text(tag) for tag in keywords.split(',') if self.clean_text(tag)])
             for tag_elem in soup.select('.tag a, .tags a, [class*="tag"] a'):
                 tag_text = self.clean_text(tag_elem.get_text())
-                if 2 < len(tag_text) < 50:
+                # '#'-prefix = mục "hashtag xu hướng" thuộc widget chung của trang (như đã gặp ở
+                # VietnamnetScraper), không phải tag riêng của bài — loại luôn cho an toàn.
+                if 2 < len(tag_text) < 50 and not tag_text.startswith('#'):
                     tags.append(tag_text)
             article.tags = list(dict.fromkeys(tags))[:10]
 

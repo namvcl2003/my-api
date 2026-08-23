@@ -57,6 +57,13 @@ const authMiddleware = async (req, res, next) => {
       });
     }
 
+    if (user.locked) {
+      return res.status(401).json({
+        error: 'Tài khoản đã bị khóa',
+        code: 'ACCOUNT_LOCKED'
+      });
+    }
+
     // Gắn user vào request
     req.user = user;
     req.userId = user._id;
@@ -105,7 +112,7 @@ const optionalAuth = async (req, res, next) => {
         'OPTIONAL_AUTH_DB_TIMEOUT'
       );
 
-      if (user && user.isActive) {
+      if (user && user.isActive && !user.locked) {
         req.user = user;
         req.userId = user._id;
       }

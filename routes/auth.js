@@ -32,6 +32,18 @@ const avatarUpload = multer({
 // URL tĩnh graph.facebook.com/{id}/picture (không kèm access token) bị Facebook trả về ảnh mặc
 // định (silhouette) dù ảnh đại diện thật sự công khai — Graph API bản mới chỉ trả ảnh thật cho
 // request có access token hợp lệ. Gọi trực tiếp bằng access token của chính user để lấy đúng ảnh.
+// URL "graph.facebook.com/{id}/picture" trần (không query/access token) là dạng avatar CŨ hay bị
+// Facebook trả về ảnh mặc định/rỗng (xem comment fetchFacebookRealPicture bên dưới) — tài khoản
+// nào lỡ bị lưu avatar dạng này (từ trước khi có fetchFacebookRealPicture, hoặc từ 1 lần đăng
+// nhập facebookAccessToken bị thiếu) coi như "đã có avatar" nên các lần đăng nhập lại sau đều bị
+// bỏ qua bước đồng bộ, kẹt vĩnh viễn với ảnh không dùng được. Nhận diện đúng dạng URL này để vẫn
+// cho phép thay bằng ảnh thật mới lấy được, KHÔNG đụng tới avatar user đã tự tải lên (Cloudinary).
+const STALE_FACEBOOK_AVATAR_PATTERN = /^https:\/\/graph\.facebook\.com\/\d+\/picture$/;
+function needsAvatarSync(currentAvatar, provider) {
+  if (!currentAvatar) return true;
+  return provider === 'facebook' && STALE_FACEBOOK_AVATAR_PATTERN.test(currentAvatar);
+}
+
 async function fetchFacebookRealPicture(accessToken) {
   try {
     const url = `https://graph.facebook.com/me?fields=picture.type(large)&access_token=${encodeURIComponent(accessToken)}`;
@@ -96,7 +108,7 @@ router.post('/firebase-login', async (req, res) => {
         // Liên kết tài khoản local với Firebase
         user.firebaseUid = uid;
         user.provider = provider;
-        if (!user.avatar && picture) user.avatar = picture;
+        if (picture && needsAvatarSync(user.avatar, provider)) user.avatar = picture;
         await user.save();
       } else {
         // Tạo user mới từ social login
@@ -115,7 +127,7 @@ router.post('/firebase-login', async (req, res) => {
       // bị thiếu (vd. user chưa cấp quyền email/ảnh lúc đó, giờ cấp lại/Facebook trả đủ hơn).
       // Trước đây không có bước này nên tài khoản bị kẹt vĩnh viễn với avatar rỗng/email giả.
       let changed = false;
-      if (!user.avatar && picture) {
+      if (picture && needsAvatarSync(user.avatar, provider)) {
         user.avatar = picture;
         changed = true;
       }
@@ -135,6 +147,13 @@ router.post('/firebase-login', async (req, res) => {
       return res.status(403).json({
         error: 'Tài khoản đã bị vô hiệu hóa',
         code: 'ACCOUNT_DISABLED'
+      });
+    }
+
+    if (user.locked) {
+      return res.status(403).json({
+        error: 'Tài khoản đã bị khóa',
+        code: 'ACCOUNT_LOCKED'
       });
     }
 
@@ -315,6 +334,13 @@ router.post('/login', async (req, res) => {
       });
     }
 
+    if (error.message.includes('Tài khoản đã bị khóa')) {
+      return res.status(403).json({
+        error: error.message,
+        code: 'ACCOUNT_LOCKED'
+      });
+    }
+
     res.status(500).json({
       error: 'Lỗi khi đăng nhập',
       code: 'LOGIN_ERROR'
@@ -339,7 +365,7 @@ router.post('/refresh', async (req, res) => {
 
     // Kiểm tra user
     const user = await User.findById(decoded.userId);
-    if (!user || !user.isActive) {
+    if (!user || !user.isActive || user.locked) {
       return res.status(401).json({
         error: 'Người dùng không hợp lệ',
         code: 'INVALID_USER'
@@ -811,7 +837,7 @@ router.post('/forgot-password', async (req, res) => {
     const user = await User.findOne({ email: email.toLowerCase() });
 
     // Không tiết lộ email có tồn tại hay không (bảo mật)
-    if (!user || !user.isActive) {
+    if (!user || !user.isActive || user.locked) {
       return res.json({
         success: true,
         message: 'Nếu email tồn tại, bạn sẽ nhận được hướng dẫn reset mật khẩu'

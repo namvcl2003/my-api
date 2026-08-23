@@ -37,6 +37,7 @@ const crawlerManager = require('./services/crawlerManager');
 const crawlerScheduler = require('./services/crawlerSchedulerService');
 const notificationDigestScheduler = require('./services/notificationDigestSchedulerService');
 const { refreshSensitiveKeywordsCache } = require('./utils/moderationRules');
+const { refreshSearchSettingsCache } = require('./utils/searchSettings');
 
 // ========== MIDDLEWARE ==========
 
@@ -124,6 +125,7 @@ const scheduleDbReconnect = () => {
     await connectDB();
     if (mongoose.connection.readyState === 1) {
       await refreshSensitiveKeywordsCache().catch(() => {});
+      await refreshSearchSettingsCache().catch(() => {});
       await crawlerScheduler.loadFromSettings({ startIfEnabled: true }).catch((err) => {
         console.warn('⚠️ Không thể nạp scheduler sau khi DB reconnect:', err.message);
       });
@@ -438,6 +440,7 @@ const startServer = async () => {
     await connectDB();
     if (mongoose.connection.readyState === 1) {
       await refreshSensitiveKeywordsCache();
+      await refreshSearchSettingsCache();
       await crawlerScheduler.loadFromSettings({ startIfEnabled: true });
       if (crawlerScheduler.getStatus().enabled && crawlerScheduler.getStatus().runOnStart) {
         setTimeout(() => crawlerScheduler.runOnce('schedule'), 3000);

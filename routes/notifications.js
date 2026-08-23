@@ -161,6 +161,12 @@ router.get('/inbox', authMiddleware, async (req, res) => {
 
     const query = {
       status: 'sent',
+      // 'escalation'/'revision_request' là kênh trao đổi công việc NỘI BỘ giữa TBT/BTV (xem
+      // routes/admin/notifications.js's /internal-notifications + admin_notif_bell.dart) — luôn
+      // nhắm targetUsers đúng 1 người nên trước đây lọt qua $or bên dưới, khiến tài khoản nào vừa
+      // là BTV/TBT vừa dùng app đọc tin thường cũng thấy các thông báo "[Đã sửa xong]...",
+      // "[Yêu cầu chỉnh sửa]..." lẫn trong hộp thư của độc giả. Loại hẳn 2 type này khỏi /inbox.
+      type: { $nin: ['escalation', 'revision_request'] },
       $or: [
         { targetUsers: { $exists: false } },
         { targetUsers: { $size: 0 } },

@@ -9,6 +9,7 @@ const Article = require('../models/Article');
 const ReadingHistory = require('../models/ReadingHistory');
 const RecommendationEvent = require('../models/RecommendationEvent');
 const UserPreference = require('../models/UserPreference');
+const RecommendationService = require('./recommendationService');
 
 const POSITIVE_EVENT_TYPES = ['click', 'read', 'bookmark', 'reaction'];
 
@@ -469,6 +470,29 @@ class TwoTowerRecommendationService {
     return boost;
   }
 
+  // 2 slider "Ưu tiên tin mới"/"Ưu tiên tin phổ biến" (UserPreference.settings) trước đây CHỈ được
+  // RecommendationService (rule-based) đọc — nhánh Two-Tower (được 'hybrid' ưu tiên chạy trước)
+  // hoàn toàn bỏ qua, nên với user có đủ lịch sử đọc để Two-Tower hoạt động, 2 slider này không hề
+  // có tác dụng. Tái dùng đúng công thức tính điểm recency/popularity của RecommendationService
+  // (đã publicly static) để không lặp lại logic, rồi trung tâm hoá quanh 0.5 — bài "trung bình"
+  // không đổi điểm, chỉ đẩy/hạ nhẹ theo đúng mức user đã chọn, giữ biên độ ±25% để không lấn át
+  // điểm mô hình đã học (cùng tinh thần với preferenceBoost ở trên).
+  static recencyPopularityBoost(article, settings) {
+    const recencyWeight = typeof settings?.recencyWeight === 'number' ? settings.recencyWeight : 0.4;
+    const popularityWeight = typeof settings?.popularityWeight === 'number' ? settings.popularityWeight : 0.2;
+
+    const recencyScore01 = RecommendationService.calculateRecencyScore(
+      RecommendationService.getArticleDate(article)
+    ) / 100;
+    const popularityScore01 = RecommendationService.calculatePopularityScore(article) / 100;
+
+    const adjustment =
+      (recencyScore01 - 0.5) * recencyWeight * 0.5 +
+      (popularityScore01 - 0.5) * popularityWeight * 0.5;
+
+    return Math.max(0.75, Math.min(1.25, 1 + adjustment));
+  }
+
   static async getRecommendations(userId, options = {}) {
     const {
       limit = 20,
@@ -481,9 +505,10 @@ class TwoTowerRecommendationService {
     if (!userEmbedding) return [];
 
     const userPreference = await UserPreference.findOne({ userId })
-      .select('explicitPreferences')
+      .select('explicitPreferences settings')
       .lean();
     const explicitPreferences = userPreference?.explicitPreferences || null;
+    const settings = userPreference?.settings || null;
 
     let excludedIds = null;
     if (excludeRead) {
@@ -521,8 +546,9 @@ class TwoTowerRecommendationService {
       const stalePenalty = row.dense_features.is_stale ? 0.82 : 1;
       const crawlDelayPenalty = Math.max(0.75, 1 - Math.min(row.dense_features.crawl_delay_hours || 0, 168) / 672);
       const preferenceBoost = this.preferenceBoost(article, explicitPreferences);
+      const recencyPopularityBoost = this.recencyPopularityBoost(article, settings);
       const score = (typeof mlScore === 'number' ? mlScore : cosineScore)
-        * stalePenalty * crawlDelayPenalty * preferenceBoost;
+        * stalePenalty * crawlDelayPenalty * preferenceBoost * recencyPopularityBoost;
 
       return {
         // article ở đây vẫn là bản RÚT GỌN (đủ cho applyDiversity đọc category/source) — hydrate
@@ -534,6 +560,7 @@ class TwoTowerRecommendationService {
           adjusted: score * 100,
           final: score * 100,
           preference: preferenceBoost,
+          recencyPopularity: recencyPopularityBoost,
           model: modelScores ? 'two_tower_v1' : 'embedding_cosine_fallback',
           position: index
         }
@@ -541,7 +568,8 @@ class TwoTowerRecommendationService {
     }).filter(item => item.scores.adjusted >= minScore);
 
     scored.sort((a, b) => b.scores.adjusted - a.scores.adjusted);
-    const selected = this.applyDiversity(scored, limit);
+    const diversityFactor = typeof settings?.diversityFactor === 'number' ? settings.diversityFactor : 0.3;
+    const selected = this.applyDiversity(scored, limit, diversityFactor);
     return this.hydrateArticles(selected);
   }
 
@@ -583,7 +611,10 @@ class TwoTowerRecommendationService {
     return result.filter(Boolean);
   }
 
-  static applyDiversity(scored, limit) {
+  // diversityFactor (UserPreference.settings, slider "Độ đa dạng nội dung") nội suy giữa "bỏ qua
+  // hẳn phạt đa dạng" (0 → giữ nguyên điểm mô hình) và "áp đủ 100% mức phạt" (1) — CÙNG công thức
+  // RecommendationService (rule-based) đã dùng, để 2 nhánh xử lý slider này nhất quán với nhau.
+  static applyDiversity(scored, limit, diversityFactor = 0.3) {
     const selected = [];
     const categoryCounts = new Map();
     const sourceCounts = new Map();
@@ -594,13 +625,14 @@ class TwoTowerRecommendationService {
       const categoryCount = categoryCounts.get(item.article.category) || 0;
       const sourceCount = sourceCounts.get(item.article.source) || 0;
       const diversityPenalty = Math.max(0.65, 1 - (categoryCount * 0.08) - (sourceCount * 0.04));
+      const appliedPenalty = 1 - diversityFactor + (diversityFactor * diversityPenalty);
 
       selected.push({
         ...item,
         scores: {
           ...item.scores,
           diversity: diversityPenalty,
-          adjusted: item.scores.adjusted * diversityPenalty
+          adjusted: item.scores.adjusted * appliedPenalty
         }
       });
 

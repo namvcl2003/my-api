@@ -52,6 +52,19 @@ const systemSettingsSchema = new mongoose.Schema({
     allowClientOverride: { type: Boolean, default: true },
   },
 
+  // Model embedding dùng cho tìm kiếm ngữ nghĩa (GET /api/articles/search/semantic) khi request
+  // KHÔNG tự chỉ định ?model= — 'bkai' là model chính đang chạy thật (768 chiều), 'aiteamvn' là
+  // model so sánh (1024 chiều, xem services/semanticEncoderService.js MODEL_REGISTRY). Đổi ở đây
+  // đổi trải nghiệm tìm kiếm cho MỌI người dùng thật — khác với tham số ?model= trên từng request
+  // (chỉ dùng cho công cụ so sánh nội bộ /admin/reports/semantic-search-evaluations/compare).
+  search: {
+    semanticEmbeddingModel: {
+      type: String,
+      enum: ['bkai', 'aiteamvn'],
+      default: 'bkai',
+    },
+  },
+
   notificationDigest: {
     enabled: { type: Boolean, default: false },
     cron: { type: String, default: '0 */1 * * *' },

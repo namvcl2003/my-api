@@ -276,6 +276,10 @@ userSchema.statics.findByCredentials = async function(email, password) {
     throw new Error('Tài khoản đã bị vô hiệu hóa');
   }
 
+  if (user.locked) {
+    throw new Error('Tài khoản đã bị khóa');
+  }
+
   return user;
 };
 

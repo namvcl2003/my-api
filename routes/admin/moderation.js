@@ -42,6 +42,25 @@ const {
 // KHÔNG, xem giải thích ở GET /moderation bên dưới.
 const CHIEF_TIER_ROLES = ['admin', 'editor_in_chief', 'chief_editor'];
 
+// Điều kiện "bài chưa từng được quyết định" — dùng chung giữa baseFilter (liệt kê hàng đợi, xem GET
+// /moderation) và approve/reject (compare-and-swap trong findOneAndUpdate). Trước đây approve/reject
+// ghi thẳng bằng findByIdAndUpdate không kiểm tra moderation_status hiện tại, nên staffAccess
+// (moderator, quyền thấp nhất) gọi thẳng approve lên 1 bài đang 'unpublished' (đã bị TBT gỡ vì lý do
+// pháp lý, chỉ editorInChiefAccess mới được /republish) vẫn thành công — bỏ qua hoàn toàn phân
+// quyền của /republish. Tương tự reject có thể gỡ 1 bài đang 'approved' khỏi trang công khai mà
+// không cần lý do/quyền như /unpublish yêu cầu. Dùng cùng điều kiện với baseFilter cũng đóng luôn
+// race condition (2 admin approve/reject cùng lúc 1 bài — người ghi sau sẽ nhận 409 vì bài không
+// còn khớp điều kiện "chưa quyết định" nữa).
+function undecidedOrFilter() {
+  return [
+    { moderation_status: 'pending' },
+    {
+      moderation_status: { $nin: ['approved', 'rejected', 'unpublished', 'scheduled', 'draft'] },
+      moderated_at: { $exists: false },
+    },
+  ];
+}
+
 // Dùng ở cả GET /moderation (ẩn khỏi danh sách) lẫn approve/reject (khoá cứng, phòng trường hợp
 // gọi thẳng API bỏ qua danh sách) — 1 bài đang có RevisionRequest chưa đóng thì KHÔNG ai được
 // duyệt/từ chối trực tiếp nữa, kể cả TBT vừa tạo yêu cầu đó, tới khi yêu cầu đóng lại.
@@ -166,18 +185,13 @@ router.get('/moderation', staffAccess, async (req, res) => {
     }).distinct('article_id');
 
     const baseFilter = {
-      $or: [
-        // 1. Explicitly marked for review (user-submitted, hoặc bài BTV tự soạn gửi duyệt)
-        { moderation_status: 'pending' },
-        // 2. TẤT CẢ bài crawl chưa từng được ai quyết định — không còn lọc theo từ khoá nhạy cảm/
-        // điểm chất lượng nữa (trước đây chỉ 2 nhóm này mới bắt buộc vào hàng chờ, phần còn lại bị
-        // autoApproveEligibleArticles() tự duyệt sau NLP). Giờ mọi bài crawl đều phải qua đây.
-        // 'draft' loại trừ tường minh: bài nháp BTV tự soạn chưa gửi duyệt không thuộc hàng chờ này.
-        {
-          moderation_status: { $nin: ['approved', 'rejected', 'unpublished', 'scheduled', 'draft'] },
-          moderated_at: { $exists: false },
-        },
-      ],
+      // 1. Explicitly marked for review (user-submitted, hoặc bài BTV tự soạn gửi duyệt)
+      // 2. TẤT CẢ bài crawl chưa từng được ai quyết định — không còn lọc theo từ khoá nhạy cảm/
+      // điểm chất lượng nữa (trước đây chỉ 2 nhóm này mới bắt buộc vào hàng chờ, phần còn lại bị
+      // autoApproveEligibleArticles() tự duyệt sau NLP). Giờ mọi bài crawl đều phải qua đây.
+      // 'draft' loại trừ tường minh: bài nháp BTV tự soạn chưa gửi duyệt không thuộc hàng chờ này.
+      // Cùng điều kiện dùng để khoá compare-and-swap ở approve/reject, xem undecidedOrFilter().
+      $or: undecidedOrFilter(),
       _id: { $nin: activeRevisionArticleIds },
     };
 
@@ -266,13 +280,23 @@ router.post('/moderation/:id/approve', staffAccess, async (req, res) => {
     }
 
     const { note } = req.body;
-    await Article.findByIdAndUpdate(req.params.id, {
-      moderation_status: 'approved',
-      moderation_note: note,
-      moderation_reason: '',
-      moderated_at: new Date(),
-      moderated_by: req.user?._id,
-    });
+    const updated = await Article.findOneAndUpdate(
+      { _id: req.params.id, $or: undecidedOrFilter() },
+      {
+        moderation_status: 'approved',
+        moderation_note: note,
+        moderation_reason: '',
+        moderated_at: new Date(),
+        moderated_by: req.user?._id,
+      },
+      { new: true }
+    );
+    if (!updated) {
+      return res.status(409).json({
+        error: 'Bài viết đã có quyết định kiểm duyệt khác (đã duyệt/từ chối/gỡ/lên lịch) — tải lại hàng đợi',
+        code: 'ALREADY_DECIDED',
+      });
+    }
     await log(req, 'article.approve', 'Article', req.params.id, { note });
     res.json({ success: true });
   } catch (err) {
@@ -302,12 +326,22 @@ router.post('/moderation/:id/reject', staffAccess, async (req, res) => {
 
     const { reason } = req.body;
     if (!reason) return res.status(400).json({ error: 'Cần lý do từ chối' });
-    await Article.findByIdAndUpdate(req.params.id, {
-      moderation_status: 'rejected',
-      moderation_reason: reason,
-      moderated_at: new Date(),
-      moderated_by: req.user?._id,
-    });
+    const updated = await Article.findOneAndUpdate(
+      { _id: req.params.id, $or: undecidedOrFilter() },
+      {
+        moderation_status: 'rejected',
+        moderation_reason: reason,
+        moderated_at: new Date(),
+        moderated_by: req.user?._id,
+      },
+      { new: true }
+    );
+    if (!updated) {
+      return res.status(409).json({
+        error: 'Bài viết đã có quyết định kiểm duyệt khác (đã duyệt/từ chối/gỡ/lên lịch) — tải lại hàng đợi',
+        code: 'ALREADY_DECIDED',
+      });
+    }
     await log(req, 'article.reject', 'Article', req.params.id, { reason });
     res.json({ success: true });
   } catch (err) {
